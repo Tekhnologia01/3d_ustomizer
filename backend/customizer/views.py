@@ -1099,9 +1099,20 @@ def generate_product_3d(request, pk):
             # TripoService needs an absolute path or accessible URL.
             # Local dev URLs won't work for Tripo, so we use upload_file for local files.
             logger.info(f"Using local file from p.image: {p.image.path}")
+            
+            # Form the multi-view payload if other images exist
+            paths = {'front': p.image.path}
+            if p.left_image and getattr(p.left_image, 'path', None): paths['left'] = p.left_image.path
+            if p.right_image and getattr(p.right_image, 'path', None): paths['right'] = p.right_image.path
+            if p.back_image and getattr(p.back_image, 'path', None): paths['back'] = p.back_image.path
+            
             file_path = p.image.path
             try:
-                task_id = TripoService.generate_from_local_file(file_path, texture_quality=texture_quality)
+                if len(paths) > 1:
+                    logger.info(f"Multiple views detected: {list(paths.keys())}. Using Tripo multiview API.")
+                    task_id = TripoService.generate_from_multiview(paths, texture_quality=texture_quality)
+                else:
+                    task_id = TripoService.generate_from_local_file(file_path, texture_quality=texture_quality)
             except Exception as e:
                 logger.error(f"Tripo API call failed for local file: {e}")
                 import traceback

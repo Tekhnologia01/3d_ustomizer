@@ -146,6 +146,62 @@ class TripoService:
 
     @classmethod
     @retry_on_failure(max_retries=3, delay=2, backoff=2)
+    def generate_from_multiview(cls, file_paths: dict, model_version="v3.1-20260211", texture_quality="standard", **kwargs):
+        """
+        Upload multiple local files (front, left, back, right) and start a multiview-to-model task.
+        """
+        logger.info(f"TRIPO_API_KEY configured: {bool(TRIPO_API_KEY)}")
+        if not TRIPO_API_KEY:
+            raise ValueError("Tripo API key is not configured in settings or environment.")
+        
+        # Check balance before attempting generation
+        try:
+            balance_info = cls.check_balance()
+            if balance_info.get('balance', 0) < 30:
+                logger.warning(f"Low balance warning")
+        except Exception:
+            pass
+
+        # Tripo multiview API requires exactly 4 items in this strict order
+        sides_order = ['front', 'left', 'back', 'right']
+        files_payload = []
+        
+        import os
+        for side in sides_order:
+            path = file_paths.get(side)
+            if path and os.path.exists(path):
+                token = cls.upload_file(path)
+                file_ext = os.path.splitext(path)[1].lower().lstrip('.')
+                file_type = file_ext if file_ext in ['jpg', 'jpeg', 'png', 'webp'] else 'jpg'
+                files_payload.append({
+                    "type": file_type,
+                    "file_token": token
+                })
+            else:
+                # Omit missing files, but front is usually mandatory
+                files_payload.append({}) 
+
+        payload = {
+            "files": files_payload,
+            "model": model_version,
+            "texture": True,
+            "texture_quality": texture_quality,
+            **kwargs
+        }
+        logger.info(f"Sending multiview payload to Tripo API")
+        response = requests.post(f"{cls.BASE_URL}/generation/multiview-to-model", headers=cls.get_headers(), json=payload, timeout=45)
+        response.raise_for_status()
+        data = response.json()
+        
+        if data.get("code") == 0 and "data" in data and "task_id" in data["data"]:
+            task_id = data["data"]["task_id"]
+            logger.info(f"Successfully started Tripo multiview task: {task_id}")
+            return task_id
+        
+        raise Exception(f"Failed to start Tripo multiview task: {data}")
+
+    @classmethod
+    @retry_on_failure(max_retries=3, delay=2, backoff=2)
     def generate_from_image(cls, image_url: str, model_version="v3.1-20260211", texture_quality="standard", **kwargs):
         """
         Step 1: Start a 3D generation task using a public image URL.
