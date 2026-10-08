@@ -12,7 +12,7 @@ from django.utils.text import slugify
 from django.core.files.base import ContentFile
 from rest_framework_simplejwt.authentication import JWTAuthentication
 from rest_framework.exceptions import AuthenticationFailed
-from .models import Product, ProductColor, ProductFamily, DesignZone, Client, DesignSubmission
+from .models import Product, ProductColor, ProductFamily, DesignZone, Client, DesignSubmission, GeneratedModelHistory
 
 def get_user_from_jwt(request):
     try:
@@ -266,6 +266,11 @@ def api_products(request):
         'color_hex': p.color_hex,
         'imprint_methods': get_imprint_methods(p),
         'color_variants': serialize_product_colors(p),
+        'model_history': [{
+            'id': h.id,
+            'url': h.model_3d.url if h.model_3d else h.tripo_model_url,
+            'created_at': h.created_at.isoformat()
+        } for h in (p.model_history.all() if hasattr(p, 'model_history') else [])],
     } for p in products_qs]
     return JsonResponse(products, safe=False)
 
@@ -1551,53 +1556,19 @@ def complete_tripo_generation(request):
             
             logger.info(f"Model downloaded successfully, size: {len(model_response.content)} bytes")
             
-            # Download and save the rendered image (preview thumbnail) if available
-            if rendered_image_url:
-                logger.info(f"Downloading preview image from Tripo: {rendered_image_url}")
-                try:
-                    # Download with retry logic
-                    max_retries = 3
-                    retry_delay = 2
-                    image_response = None
-                    
-                    for attempt in range(max_retries):
-                        try:
-                            image_response = requests.get(rendered_image_url, timeout=30)
-                            image_response.raise_for_status()
-                            break
-                        except requests.exceptions.RequestException as e:
-                            if attempt < max_retries - 1:
-                                logger.warning(f"Image download attempt {attempt + 1} failed, retrying in {retry_delay}s: {e}")
-                                time.sleep(retry_delay)
-                                retry_delay *= 2
-                            else:
-                                raise Exception(f"Failed to download preview image after {max_retries} attempts: {e}")
-                    
-                    if image_response:
-                        # Determine file extension from URL or default to .png
-                        from urllib.parse import urlparse
-                        parsed_url = urlparse(rendered_image_url)
-                        ext = os.path.splitext(parsed_url.path)[1] or '.png'
-                        
-                        # Create temporary file for the image
-                        with tempfile.NamedTemporaryFile(delete=False, suffix=ext) as temp_image_file:
-                            temp_image_file.write(image_response.content)
-                        image_temp_path = temp_image_file.name
-                    
-                        try:
-                            # Save the image to the product's image field (or a dedicated preview field)
-                            # Using the existing image field as a preview/thumbnail
-                            with open(image_temp_path, 'rb') as img_f:
-                                product.image.save(f'{product.name.replace(" ", "_")}_preview{ext}', File(img_f), save=False)
-                            
-                            logger.info(f"Preview image downloaded successfully, size: {len(image_response.content)} bytes")
-                        finally:
-                            # Clean up temporary image file
-                            if os.path.exists(image_temp_path):
-                                os.unlink(image_temp_path)
-                except Exception as e:
-                    # Log but don't fail if preview image download fails
-                    logger.warning(f"Failed to download preview image: {e}")
+            # Save historical record
+            history = GeneratedModelHistory.objects.create(
+                product=product,
+                tripo_task_id=task_id,
+                tripo_model_url=model_url
+            )
+            with open(model_temp_path, 'rb') as hf:
+                history.model_3d.save(f'{product.name.replace(" ", "_")}_history_{history.id}3d.glb', File(hf), save=True)
+            
+            # The rendered HTML preview from Tripo was previously overwriting the 
+            # primary `product.image` field (the front image), which corrupted 
+            # the user's high-res uploaded static image. We have removed this 
+            # block entirely so the user's static asset is perfectly preserved.
             
             # Save the product with all the updated fields
             product.tripo_status = 'success'
@@ -1624,6 +1595,28 @@ def complete_tripo_generation(request):
         logger = logging.getLogger(__name__)
         logger.error(f"Error completing Tripo generation: {e}")
         return JsonResponse({'error': str(e)}, status=500)
+
+@require_POST
+def set_active_model(request, pk):
+    try:
+        product = get_object_or_404(Product, pk=pk)
+        data = json.loads(request.body)
+        history_id = data.get('history_id')
+        history_item = get_object_or_404(GeneratedModelHistory, pk=history_id, product=product)
+
+        model_owner = product.family if product.family else product
+        model_owner.model_3d = history_item.model_3d
+        model_owner.tripo_model_url = history_item.tripo_model_url
+        model_owner.save()
+        
+        if model_owner != product:
+            product.tripo_model_url = history_item.tripo_model_url
+            product.save()
+
+        return JsonResponse({'success': True, 'model_url': model_owner.get_model_3d_url})
+    except Exception as e:
+        return JsonResponse({'error': str(e)}, status=400)
+
 from django.http import HttpResponse
 from PIL import Image
 import io

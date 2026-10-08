@@ -387,3 +387,14 @@ class DesignSubmission(models.Model):
 
     class Meta:
         ordering = ['-created_at']
+
+
+class GeneratedModelHistory(models.Model):
+    product = models.ForeignKey(Product, on_delete=models.CASCADE, related_name='model_history')
+    model_3d = models.FileField(upload_to='models/history/', null=True, blank=True)
+    tripo_task_id = models.CharField(max_length=255, null=True, blank=True)
+    tripo_model_url = models.URLField(max_length=2000, null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['-created_at']

@@ -11,6 +11,7 @@ urlpatterns = [
     path('api/products/<int:pk>/delete/', jwt_staff_required(views.delete_product), name='delete_product'), # DELETE product
     path('api/products/<int:pk>/generate-3d/', jwt_staff_required(views.generate_product_3d), name='generate_product_3d'), # POST generate 3D model
     path('api/products/<int:pk>/reset-tripo-status/', jwt_staff_required(views.reset_tripo_status), name='reset_tripo_status'), # POST reset tripo status
+    path('api/products/<int:pk>/set-active-model/', jwt_staff_required(views.set_active_model), name='set_active_model'), # POST set active 3d model
     path('api/products/<int:pk>/embed-snippet/', views.product_embed_snippet, name='product_embed_snippet'), # GET embed snippet
     path('api/products/bulk-embed-export/', jwt_staff_required(views.bulk_embed_export), name='bulk_embed_export'), # GET CSV export
     path('api/zones/<int:pk>/',       views.get_zones,      name='get_zones'),       # GET zones for a product
