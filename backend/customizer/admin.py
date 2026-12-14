@@ -3,7 +3,7 @@ from django.http import HttpResponse
 from django.utils.html import format_html
 from django.urls import reverse
 import csv
-from .models import Product, ProductColor, ProductFamily, DesignZone, Client, UserProfile, ImprintMethod, Material, DesignSubmission
+from .models import CustomerProductVideo, Product, ProductColor, ProductFamily, DesignZone, Client, UserProfile, ImprintMethod, Material, DesignSubmission
 
 
 class DesignZoneInline(admin.TabularInline):
@@ -120,7 +120,8 @@ class DesignZoneAdmin(admin.ModelAdmin):
 
 @admin.register(Client)
 class ClientAdmin(admin.ModelAdmin):
-    list_display = ['name', 'slug', 'is_active']
+    list_display = ['name', 'slug', 'allow_3d_view', 'allow_video_view', 'is_active']
+    list_editable = ['allow_3d_view', 'allow_video_view']
     prepopulated_fields = {'slug': ('name',)}
 
 @admin.register(UserProfile)
@@ -172,6 +173,14 @@ class DesignSubmissionAdmin(admin.ModelAdmin):
             '⬇ Download PDF</a>',
             url
         )
+
+
+@admin.register(CustomerProductVideo)
+class CustomerProductVideoAdmin(admin.ModelAdmin):
+    list_display = ['id', 'product', 'customer', 'client', 'color_name', 'status', 'created_at']
+    list_filter = ['status', 'client', 'created_at']
+    search_fields = ['product__name', 'customer__email', 'customer__username']
+    readonly_fields = ['interaction_id', 'created_at', 'updated_at']
 
     @admin.display(description='Design Preview')
     def preview_image(self, obj):

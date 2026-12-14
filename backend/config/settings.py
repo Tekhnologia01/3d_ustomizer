@@ -122,6 +122,11 @@ if not TRIPO_API_KEY:
     import logging
     logging.getLogger(__name__).warning('TRIPO_API_KEY is not set — 3D generation will not work.')
 
+GEMINI_API_KEY = os.getenv('GEMINI_API_KEY', '')
+if not GEMINI_API_KEY:
+    import logging
+    logging.getLogger(__name__).warning('GEMINI_API_KEY is not set — Gemini video generation will not work.')
+
 
 # DRF & JWT Configuration
 REST_FRAMEWORK = {

@@ -1,5 +1,6 @@
 from django.urls import path
 from . import views
+from . import views_customer_auth
 from .jwt_auth import jwt_staff_required
 
 app_name = 'customizer'
@@ -10,6 +11,15 @@ urlpatterns = [
     path('api/products/<int:pk>/update/', jwt_staff_required(views.update_product), name='update_product'), # POST update product
     path('api/products/<int:pk>/delete/', jwt_staff_required(views.delete_product), name='delete_product'), # DELETE product
     path('api/products/<int:pk>/generate-3d/', jwt_staff_required(views.generate_product_3d), name='generate_product_3d'), # POST generate 3D model
+    path('api/products/<int:pk>/generate-video/', jwt_staff_required(views.generate_product_video), name='generate_product_video'),
+    path('api/products/<int:pk>/video-status/', jwt_staff_required(views.get_product_video_status), name='get_product_video_status'),
+    path('api/embed/products/<int:pk>/generate-video/', views.generate_embedded_product_video, name='generate_embedded_product_video'),
+    path('api/embed/products/<int:pk>/video-status/', views.get_embedded_product_video_status, name='get_embedded_product_video_status'),
+    path('api/embed/products/<int:pk>/customer/register/', views_customer_auth.register_customer, name='register_customer'),
+    path('api/embed/products/<int:pk>/customer/login/', views_customer_auth.login_customer, name='login_customer'),
+    path('api/embed/products/<int:pk>/customer/videos/', views.generate_customer_product_video, name='generate_customer_product_video'),
+    path('api/embed/products/<int:pk>/customer/videos/list/', views.list_customer_product_videos, name='list_customer_product_videos'),
+    path('api/embed/products/<int:pk>/customer/videos/<int:video_id>/', views.get_customer_product_video_status, name='get_customer_product_video_status'),
     path('api/products/<int:pk>/reset-tripo-status/', jwt_staff_required(views.reset_tripo_status), name='reset_tripo_status'), # POST reset tripo status
     path('api/products/<int:pk>/set-active-model/', jwt_staff_required(views.set_active_model), name='set_active_model'), # POST set active 3d model
     path('api/products/<int:pk>/embed-snippet/', views.product_embed_snippet, name='product_embed_snippet'), # GET embed snippet
@@ -19,6 +29,7 @@ urlpatterns = [
     path('api/design-submissions/',   views.create_design_submission, name='create_design_submission'), # POST save shopper design submission
     path('api/design-submissions/<int:pk>/pdf/', jwt_staff_required(views.download_submission_pdf), name='download_submission_pdf'), # GET download PDF
     path('api/products/<int:pk>/submissions/', jwt_staff_required(views.list_product_submissions), name='list_product_submissions'), # GET list submissions for a product
+    path('api/products/<int:pk>/submissions/pdfs/', jwt_staff_required(views.download_product_submission_pdfs), name='download_product_submission_pdfs'), # GET all product submission PDFs as ZIP
     path('api/convert-vector/',       views.convert_vector,   name='convert_vector'),  # POST convert EPS to PNG
     path('api/clients/',              jwt_staff_required(views.api_clients),      name='api_clients'),     # GET list of clients
     path('api/clients/create/',       jwt_staff_required(views.create_client),     name='create_client'),  # POST create client

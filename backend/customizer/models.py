@@ -1,4 +1,5 @@
 import secrets
+from django.conf import settings
 from django.db import models
 from django.contrib.auth.models import User
 from django.utils.text import slugify
@@ -55,6 +56,14 @@ class Client(models.Model):
     slug = models.SlugField(unique=True, blank=True)
     logo = models.ImageField(upload_to='clients/logos/', null=True, blank=True)
     primary_color = models.CharField(max_length=7, default='#6c63ff')
+    allow_3d_view = models.BooleanField(
+        default=True,
+        help_text='Allow this client to use the 3D view in the product customizer.',
+    )
+    allow_video_view = models.BooleanField(
+        default=True,
+        help_text='Allow this client to use the video view in the product customizer.',
+    )
     is_active = models.BooleanField(default=True)
     created_at = models.DateTimeField(auto_now_add=True)
 
@@ -127,6 +136,11 @@ class Product(models.Model):
     tripo_job_id = models.CharField(max_length=255, null=True, blank=True, help_text='TripO generation job ID.')
     tripo_model_url = models.URLField(max_length=2000, null=True, blank=True, help_text='URL to the generated TripO model.')
     tripo_status = models.CharField(max_length=100, null=True, blank=True, help_text='TripO model generation status.')
+    gemini_video = models.FileField(upload_to='products/videos/', null=True, blank=True)
+    gemini_video_interaction_id = models.CharField(max_length=255, null=True, blank=True)
+    gemini_video_status = models.CharField(max_length=20, blank=True, default='')
+    gemini_video_error = models.TextField(blank=True, null=True)
+    gemini_video_public_generation_used = models.BooleanField(default=False)
     material = models.ForeignKey(
         'Material', on_delete=models.SET_NULL, null=True, blank=True,
         help_text='The physical material of this product (used to auto-suggest imprint methods).'
@@ -320,7 +334,8 @@ class ProductColor(models.Model):
                 return file_field.url
             except Exception:
                 pass
-        return url_field.strip() if url_field and url_field.strip() else None
+        url = (url_field or '').strip()
+        return None if url.lower() in {'', 'none', 'null', 'undefined'} else url
 
     def __str__(self):
         return f'{self.product.name} - {self.name}'
@@ -370,6 +385,7 @@ class DesignSubmission(models.Model):
     """A persisted shopper design submission for cart/order integration."""
     client = models.ForeignKey(Client, on_delete=models.SET_NULL, null=True, blank=True, related_name='design_submissions')
     product = models.ForeignKey(Product, on_delete=models.SET_NULL, null=True, blank=True, related_name='design_submissions')
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='design_submissions')
     product_name = models.CharField(max_length=255)
     design_preview_url = models.TextField(blank=True, null=True)
     pdf_spec_sheet_url = models.TextField(blank=True, null=True)
@@ -387,6 +403,44 @@ class DesignSubmission(models.Model):
 
     class Meta:
         ordering = ['-created_at']
+
+
+class CustomerProductVideo(models.Model):
+    STATUS_CHOICES = [
+        ('generating', 'Generating'),
+        ('completed', 'Completed'),
+        ('failed', 'Failed'),
+    ]
+
+    client = models.ForeignKey(Client, on_delete=models.SET_NULL, null=True, blank=True, related_name='customer_videos')
+    product = models.ForeignKey(Product, on_delete=models.CASCADE, related_name='customer_videos')
+    customer = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='product_videos')
+    design_submission = models.ForeignKey(
+        DesignSubmission,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='videos',
+    )
+    color_name = models.CharField(max_length=100, blank=True, default='')
+    interaction_id = models.CharField(max_length=255, blank=True, null=True)
+    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='generating')
+    video = models.FileField(upload_to='products/customer-videos/', blank=True, null=True)
+    error = models.TextField(blank=True, null=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ['-created_at']
+        constraints = [
+            models.UniqueConstraint(
+                fields=['customer', 'product'],
+                name='unique_customer_product_video',
+            ),
+        ]
+
+    def __str__(self):
+        return f'{self.product.name} video for {self.customer.email or self.customer.username}'
 
 
 class GeneratedModelHistory(models.Model):
