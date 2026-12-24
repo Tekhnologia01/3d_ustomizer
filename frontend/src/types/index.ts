@@ -27,8 +27,15 @@ export interface Product {
   tripo_job_id?: string | null;
   tripo_model_url?: string | null;
   tripo_status?: string | null;
+  gemini_video_url?: string | null;
+  gemini_video_status?: 'generating' | 'completed' | 'failed' | null;
+  gemini_video_error?: string | null;
+  gemini_video_public_generation_used?: boolean;
+  allow_3d_view?: boolean;
+  allow_video_view?: boolean;
   imprint_methods?: ImprintMethod[];
   color_variants?: ProductColorVariant[];
+  model_history?: { id: number; url: string; created_at: string }[];
 }
 
 export interface ProductColorVariant {
@@ -40,6 +47,13 @@ export interface ProductColorVariant {
   left_image_url?: string | null;
   right_image_url?: string | null;
   top_image_url?: string | null;
+  model_3d_url?: string | null;
+  tripo_model_url?: string | null;
+  tripo_job_id?: string | null;
+  tripo_status?: string | null;
+  gemini_video_url?: string | null;
+  gemini_video_status?: 'generating' | 'completed' | 'failed' | null;
+  gemini_video_error?: string | null;
 }
 
 export interface Client {
@@ -49,6 +63,8 @@ export interface Client {
   primary_color?: string | null;
   logo_url?: string | null;
   is_active?: boolean;
+  allow_3d_view?: boolean;
+  allow_video_view?: boolean;
 }
 
 export interface DesignZone {
@@ -69,6 +85,8 @@ export interface DesignZone {
   point3d?: [number, number, number];
   normal3d?: [number, number, number];
   size3d?: [number, number, number];
+  /** Admin-defined list of allowed decoration methods for this zone */
+  decoration_methods?: string[];
 }
 
 export type SideKey = string;
@@ -94,4 +112,6 @@ export interface SetupZone {
   point3d?: [number, number, number];
   normal3d?: [number, number, number];
   size3d?: [number, number, number];
+  /** Admin-defined list of allowed decoration methods for this zone */
+  decoration_methods?: string[];
 }

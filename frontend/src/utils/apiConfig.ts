@@ -135,5 +135,42 @@ export async function apiFetch(path: string, options: RequestInit = {}): Promise
         });
     }
 
+    function sanitizeErrorMessage(msg: string): string {
+        if (!msg) return 'An unexpected error occurred.';
+        const lower = msg.toLowerCase();
+
+        // Return pleasant, user-friendly error interpretations
+        if (lower.includes('duplicate') || lower.includes('unique')) return 'This item already exists in the system.';
+        if (lower.includes('unauthorized') || lower.includes('forbidden') || lower.includes('permission')) return 'You do not have permission to perform this action.';
+        if (lower.includes('timeout') || lower.includes('network') || lower.includes('connection')) return 'A network connection timeout occurred. Please try again.';
+        if (lower.includes('not found') || lower.includes('doesnotexist')) return 'The requested resource could not be found.';
+
+        // If the error message is too long, technical, or seems like a raw Python exception
+        if (
+            msg.length > 80 ||
+            msg.includes('Exception') ||
+            msg.includes('Traceback') ||
+            msg.includes('Errno') ||
+            msg.includes('Traceback') ||
+            lower.includes('line ') ||
+            lower.includes('column ')
+        ) {
+            return 'An internal system error occurred. Please try again later.';
+        }
+
+        // Otherwise, simply capitalize the first letter and keep it clean
+        return msg.charAt(0).toUpperCase() + msg.slice(1);
+    }
+
+    // Wrap the response so we can automatically scrub .json() outputs across the entire application cleanly.
+    const originalJson = response.json.bind(response);
+    response.json = async () => {
+        const data = await originalJson();
+        if (data && data.error && typeof data.error === 'string') {
+            data.error = sanitizeErrorMessage(data.error);
+        }
+        return data;
+    };
+
     return response;
 }

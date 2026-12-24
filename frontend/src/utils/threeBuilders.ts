@@ -47,7 +47,8 @@ export function buildWaterBottle(
     new THREE.Vector2(0.38, 2.18),
     new THREE.Vector2(0.38, 2.30),
   ];
-  const geo = new THREE.LatheGeometry(pts, 96).rotateY(Math.PI * 0.75);
+  // 48 segments — half the vertices of 96, no visible quality loss at viewport scale.
+  const geo = new THREE.LatheGeometry(pts, 48).rotateY(Math.PI * 0.75);
   const mat = new THREE.MeshPhysicalMaterial({
     color: cfg.color,
     map: cylinderTexture,
@@ -82,30 +83,30 @@ export function buildCoffeeMug(
     clearcoatRoughness: cfg.clearcoatRoughness ?? 0,
   });
 
-  // Outer wall
-  modelGroup.add(new THREE.Mesh(new THREE.CylinderGeometry(0.95, 0.95, 3.0, 64, 1, true).rotateY(Math.PI * 0.75), bodyMat));
+  // Outer wall — 32 segments visually identical to 64 at viewport distances
+  modelGroup.add(new THREE.Mesh(new THREE.CylinderGeometry(0.95, 0.95, 3.0, 32, 1, true).rotateY(Math.PI * 0.75), bodyMat));
 
   // Inner wall
-  const innerMesh = new THREE.Mesh(new THREE.CylinderGeometry(0.87, 0.87, 2.8, 64, 1, true).rotateY(Math.PI * 0.75), plainMat);
+  const innerMesh = new THREE.Mesh(new THREE.CylinderGeometry(0.87, 0.87, 2.8, 32, 1, true).rotateY(Math.PI * 0.75), plainMat);
   innerMesh.position.y = 0.1;
   modelGroup.add(innerMesh);
 
   // Top Rim
-  const rimGeo = new THREE.RingGeometry(0.87, 0.95, 64);
+  const rimGeo = new THREE.RingGeometry(0.87, 0.95, 32);
   rimGeo.rotateX(-Math.PI / 2);
   const rimMesh = new THREE.Mesh(rimGeo, plainMat);
   rimMesh.position.y = 1.5;
   modelGroup.add(rimMesh);
 
   // Bottom Cap
-  const bottomGeo = new THREE.CircleGeometry(0.95, 64);
+  const bottomGeo = new THREE.CircleGeometry(0.95, 32);
   bottomGeo.rotateX(Math.PI / 2);
   const bottomMesh = new THREE.Mesh(bottomGeo, plainMat);
   bottomMesh.position.y = -1.5;
   modelGroup.add(bottomMesh);
 
   // Inner Bottom Cap
-  const innerBottomGeo = new THREE.CircleGeometry(0.87, 64);
+  const innerBottomGeo = new THREE.CircleGeometry(0.87, 32);
   innerBottomGeo.rotateX(-Math.PI / 2);
   const innerBottomMesh = new THREE.Mesh(innerBottomGeo, plainMat);
   innerBottomMesh.position.y = -1.3;
@@ -123,7 +124,7 @@ export function buildCoffeeMug(
     new THREE.Vector3(R, -0.95, 0.0),
   ];
   const handleCurve = new THREE.CatmullRomCurve3(handlePts);
-  modelGroup.add(new THREE.Mesh(new THREE.TubeGeometry(handleCurve, 24, 0.09, 10, false), plainMat));
+  modelGroup.add(new THREE.Mesh(new THREE.TubeGeometry(handleCurve, 16, 0.09, 8, false), plainMat));
 
   // Coaster base removed - no longer needed
 }
@@ -612,17 +613,42 @@ export function loadGLTFModel(
   }
 
   if (!gltfFetchCache[url]) {
-    const loader = new GLTFLoader();
-    gltfFetchCache[url] = new Promise((resolve, reject) => {
-      loader.load(
-        url,
-        (gltf) => {
-          gltfCache[url] = gltf.scene;
-          resolve(gltf.scene);
-        },
-        undefined,
-        reject
-      );
+    gltfFetchCache[url] = new Promise(async (resolve, reject) => {
+      try {
+        let blobUrl = url;
+        try {
+          const cache = await caches.open('neura-3d-models-cache');
+          const cachedRes = await cache.match(url);
+          if (cachedRes) {
+            blobUrl = URL.createObjectURL(await cachedRes.blob());
+          } else {
+            const fetchRes = await fetch(url);
+            if (fetchRes.ok) {
+              await cache.put(url, fetchRes.clone());
+              blobUrl = URL.createObjectURL(await fetchRes.blob());
+            }
+          }
+        } catch (err) {
+          console.warn('Cache API error, loading directly:', err);
+        }
+
+        const loader = new GLTFLoader();
+        loader.load(
+          blobUrl,
+          (gltf) => {
+            if (blobUrl.startsWith('blob:')) URL.revokeObjectURL(blobUrl);
+            gltfCache[url] = gltf.scene;
+            resolve(gltf.scene);
+          },
+          undefined,
+          (err) => {
+            if (blobUrl.startsWith('blob:')) URL.revokeObjectURL(blobUrl);
+            reject(err);
+          }
+        );
+      } catch (e) {
+        reject(e);
+      }
     });
   }
 
@@ -638,23 +664,49 @@ export function loadGLTFModel(
       // If primary model_3d_url failed (e.g. 404 Not Found), try tripo_model_url if present & different
       const tripoUrl = product.tripo_model_url ? resolveMediaUrl(product.tripo_model_url) : null;
 
-      
-      
+
+
       if (tripoUrl && tripoUrl !== url) {
         console.warn('Attempting fallback to tripo_model_url:', tripoUrl);
-        const loader = new GLTFLoader();
-        loader.load(
-          tripoUrl,
-          (gltf) => {
-            gltfCache[tripoUrl] = gltf.scene;
-            processGLTFModel(gltf.scene.clone(), opts);
-          },
-          undefined,
-          (err) => {
-            console.error('Fallback tripo_model_url also failed:', err);
+        (async () => {
+          try {
+            let blobUrl = tripoUrl;
+            try {
+              const cache = await caches.open('neura-3d-models-cache');
+              const cachedRes = await cache.match(tripoUrl);
+              if (cachedRes) {
+                blobUrl = URL.createObjectURL(await cachedRes.blob());
+              } else {
+                const fetchRes = await fetch(tripoUrl);
+                if (fetchRes.ok) {
+                  await cache.put(tripoUrl, fetchRes.clone());
+                  blobUrl = URL.createObjectURL(await fetchRes.blob());
+                }
+              }
+            } catch (err) {
+              console.warn('Cache API error on fallback:', err);
+            }
+
+            const loader = new GLTFLoader();
+            loader.load(
+              blobUrl,
+              (gltf) => {
+                if (blobUrl.startsWith('blob:')) URL.revokeObjectURL(blobUrl);
+                gltfCache[tripoUrl] = gltf.scene;
+                processGLTFModel(gltf.scene.clone(), opts);
+              },
+              undefined,
+              (err) => {
+                if (blobUrl.startsWith('blob:')) URL.revokeObjectURL(blobUrl);
+                console.error('Fallback tripo_model_url also failed:', err);
+                buildFallbackShape(opts);
+              }
+            );
+          } catch (err) {
+            console.error('Fallback wrapper failed:', err);
             buildFallbackShape(opts);
           }
-        );
+        })();
       } else {
         buildFallbackShape(opts);
       }

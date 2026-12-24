@@ -2,8 +2,10 @@
 import type { Product, SetupZone } from '../types';
 import { getSideImageUrl, resolveImageUrl, preloadProductImages } from '../utils/productImages';
 import SetupThreePreview from './SetupThreePreview';
-import { Loader2 } from 'lucide-react';
-import { apiFetch } from '../utils/apiConfig';
+import { Loader2, Redo2, Undo2 } from 'lucide-react';
+import { apiFetch, resolveMediaUrl } from '../utils/apiConfig';
+import { prefetchGLB } from '../utils/modelLoader';
+import InteractiveZone2D from './InteractiveZone2D';
 
 interface Props {
   products: Product[];
@@ -20,13 +22,12 @@ type ZoneFilter = 'all' | '2d' | '3d';
 
 const SIDES = ['front', 'back', 'left', 'right', 'top'] as const;
 const MODE_OPTIONS: { value: ZoneMode; label: string }[] = [
-  { value: 'logo', label: 'Imprint' },
-  { value: 'text', label: 'Text' },
   { value: 'combined', label: 'Combined' },
 ];
 
 const GLOBAL_KEY = '__global__';
 const RESULT_CAP = 40;
+const HISTORY_LIMIT = 100;
 
 // ── Component ────────────────────────────────────────────────────────────────
 
@@ -55,8 +56,14 @@ const CornerBrackets = () => {
 export default function SetupPage({ products, showToast, onBack }: Props) {
   const [selectedId, setSelectedId] = useState<number | ''>('');
   const [currentSide, setCurrentSide] = useState<string>('front');
-  const [mode, setMode] = useState<ZoneMode>('logo');
+  const [mode, setMode] = useState<ZoneMode>('combined');
   const [zones, setZones] = useState<SetupZone[]>([]);
+  const zonesRef = useRef<SetupZone[]>([]);
+  const undoStackRef = useRef<SetupZone[][]>([]);
+  const redoStackRef = useRef<SetupZone[][]>([]);
+  const [canUndo, setCanUndo] = useState(false);
+  const [canRedo, setCanRedo] = useState(false);
+  const [hasPersistedZones, setHasPersistedZones] = useState(false);
   const [saveState, setSaveState] = useState<SaveState>('idle');
   const [imagesReady, setImagesReady] = useState(false);
   const [isProductLoading, setIsProductLoading] = useState(false);
@@ -64,6 +71,85 @@ export default function SetupPage({ products, showToast, onBack }: Props) {
   const [dominantColor, setDominantColor] = useState<string | null>(null);
   const [preloadedImages, setPreloadedImages] = useState<Record<string, HTMLImageElement>>({});
   const [zoneFilter, setZoneFilter] = useState<ZoneFilter>('all');
+  const [activeZoneIndex, setActiveZoneIndex] = useState<number | null>(null);
+  // Track whether the user is actively dragging a 2D zone handle.
+  // While true, SetupThreePreview will skip expensive DecalGeometry rebuilds.
+  const isDragging2DRef = useRef(false);
+
+  const replaceZones = (nextZones: SetupZone[]) => {
+    zonesRef.current = nextZones;
+    setZones(nextZones);
+  };
+
+  const resetZoneHistory = (nextZones: SetupZone[]) => {
+    undoStackRef.current = [];
+    redoStackRef.current = [];
+    setCanUndo(false);
+    setCanRedo(false);
+    replaceZones(nextZones);
+  };
+
+  const commitZones = (update: (current: SetupZone[]) => SetupZone[]) => {
+    const current = zonesRef.current;
+    const next = update(current);
+    if (next === current) return;
+
+    undoStackRef.current.push(current.map((zone) => ({ ...zone })));
+    if (undoStackRef.current.length > HISTORY_LIMIT) undoStackRef.current.shift();
+    redoStackRef.current = [];
+    setCanUndo(true);
+    setCanRedo(false);
+    setSaveState('idle');
+    replaceZones(next);
+  };
+
+  const undoZoneChange = () => {
+    const previous = undoStackRef.current.pop();
+    if (!previous) return;
+
+    redoStackRef.current.push(zonesRef.current.map((zone) => ({ ...zone })));
+    setCanUndo(undoStackRef.current.length > 0);
+    setCanRedo(true);
+    replaceZones(previous);
+    setSaveState('idle');
+  };
+
+  const redoZoneChange = () => {
+    const next = redoStackRef.current.pop();
+    if (!next) return;
+
+    undoStackRef.current.push(zonesRef.current.map((zone) => ({ ...zone })));
+    setCanUndo(true);
+    setCanRedo(redoStackRef.current.length > 0);
+    replaceZones(next);
+    setSaveState('idle');
+  };
+
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (!(event.ctrlKey || event.metaKey) || event.altKey) return;
+      const target = event.target as HTMLElement | null;
+      if (target?.isContentEditable || target?.matches('input, textarea, select')) return;
+
+      const key = event.key.toLowerCase();
+      if (key === 'z' && event.shiftKey) {
+        if (!canRedo) return;
+        event.preventDefault();
+        redoZoneChange();
+      } else if (key === 'y') {
+        if (!canRedo) return;
+        event.preventDefault();
+        redoZoneChange();
+      } else if (key === 'z') {
+        if (!canUndo) return;
+        event.preventDefault();
+        undoZoneChange();
+      }
+    };
+
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [canUndo, canRedo]);
 
   // ── Client list + scalable product picker state ────────────────────────────
   const [clients, setClients] = useState<{ id: number; name: string; slug: string }[]>([]);
@@ -84,8 +170,8 @@ export default function SetupPage({ products, showToast, onBack }: Props) {
 
   useEffect(() => {
     apiFetch('/api/clients/')
-      .then((res) => res.json())
-      .then((data) => setClients(data || []))
+      .then((res) => res.ok ? res.json() : [])
+      .then((data) => setClients(Array.isArray(data) ? data : []))
       .catch((err) => {
         console.error('Failed to load clients:', err);
       });
@@ -102,7 +188,6 @@ export default function SetupPage({ products, showToast, onBack }: Props) {
       counts.set(key, (counts.get(key) || 0) + 1);
     });
     const known = clients
-      .filter((c) => counts.has(c.slug))
       .map((c) => ({ key: c.slug, label: c.name, count: counts.get(c.slug) || 0 }));
     const unknown = Array.from(counts.keys())
       .filter((k) => k !== GLOBAL_KEY && !clientsBySlug.has(k))
@@ -114,9 +199,10 @@ export default function SetupPage({ products, showToast, onBack }: Props) {
     return all;
   }, [products, clients, clientsBySlug]);
 
-  // Only compute + render matching products once the search is scoped enough
-  // (a client picked, or a real search term) " never dump every product.
-  const pickerHasScope = Boolean(pickerClientKey) || pickerSearch.trim().length >= 2;
+  // Only compute + render matching products once the search is scoped enough.
+  // For superusers with many clients we require a scope; for client users who
+  // only see their own products we show everything immediately.
+  const pickerHasScope = Boolean(pickerClientKey) || pickerSearch.trim().length >= 2 || clients.length <= 1;
 
   const pickerMatches = useMemo(() => {
     if (!pickerHasScope) return [];
@@ -153,36 +239,38 @@ export default function SetupPage({ products, showToast, onBack }: Props) {
     try {
       const res = await apiFetch(`/api/zones/${productId}/`);
       const data = await res.json();
-      setZones(
-        (data.zones || []).map((z: {
-          side: string;
-          zone_type: string;
-          x_percent: number;
-          y_percent: number;
-          width_percent: number;
-          height_percent: number;
-          angle: number;
-          source?: '2d' | '3d';
-          name?: string;
-        }) => ({
-          side: (z.side || 'front') as string,
-          type: z.zone_type as 'logo' | 'text' | 'combined',
-          x: z.x_percent,
-          y: z.y_percent,
-          w: z.width_percent,
-          h: z.height_percent,
-          angle: z.angle || 0,
-          source: z.source ?? '2d',
-          actual_width: (z as any).actual_width ?? 12.0,
-          actual_height: (z as any).actual_height ?? 12.0,
-          name: z.name || '',
-          point3d: (z as any).point3d,
-          normal3d: (z as any).normal3d,
-          size3d: (z as any).size3d,
-        }))
-      );
+      const loadedZones = (data.zones || []).map((z: {
+        side: string;
+        zone_type: string;
+        x_percent: number;
+        y_percent: number;
+        width_percent: number;
+        height_percent: number;
+        angle: number;
+        source?: '2d' | '3d';
+        name?: string;
+      }) => ({
+        side: (z.side || 'front') as string,
+        type: z.zone_type as 'logo' | 'text' | 'combined',
+        x: z.x_percent,
+        y: z.y_percent,
+        w: z.width_percent,
+        h: z.height_percent,
+        angle: z.angle || 0,
+        source: z.source ?? '2d',
+        actual_width: (z as any).actual_width ?? 12.0,
+        actual_height: (z as any).actual_height ?? 12.0,
+        name: z.name || '',
+        point3d: (z as any).point3d,
+        normal3d: (z as any).normal3d,
+        size3d: (z as any).size3d,
+        decoration_methods: (z as any).decoration_methods ?? [],
+      }));
+      resetZoneHistory(loadedZones);
+      setHasPersistedZones(loadedZones.length > 0);
     } catch {
-      setZones([]);
+      resetZoneHistory([]);
+      setHasPersistedZones(false);
     }
   }, []);
 
@@ -218,9 +306,10 @@ export default function SetupPage({ products, showToast, onBack }: Props) {
     setSelectedId(id);
     setCurrentSide('front');
     setSaveState('idle');
+    setHasPersistedZones(false);
     setSelect3DMode(false);
     if (id) loadProductZones(id as number);
-    else setZones([]);
+    else resetZoneHistory([]);
   };
 
   const selectProductFromPicker = (p: Product) => {
@@ -241,12 +330,12 @@ export default function SetupPage({ products, showToast, onBack }: Props) {
   // ── Zone manipulation ──────────────────────────────────────────────────────
 
   const deleteZone = (index: number) => {
-    setZones((prev) => prev.filter((_, i) => i !== index));
+    commitZones((prev) => prev.filter((_, i) => i !== index));
     setSaveState('idle');
   };
 
   const updateZoneProp = (index: number, prop: keyof SetupZone, val: number) => {
-    setZones((prev) => {
+    commitZones((prev) => {
       const next = [...prev];
       const z = { ...next[index], [prop]: val };
       if (prop === 'x' || prop === 'w') z.x = Math.max(0, Math.min(100 - z.w, z.x));
@@ -258,7 +347,7 @@ export default function SetupPage({ products, showToast, onBack }: Props) {
   };
 
   const updateZoneAngle = (index: number, val: number) => {
-    setZones((prev) => {
+    commitZones((prev) => {
       const next = [...prev];
       next[index] = { ...next[index], angle: val };
       return next;
@@ -267,7 +356,7 @@ export default function SetupPage({ products, showToast, onBack }: Props) {
   };
 
   const updateZoneName = (index: number, val: string) => {
-    setZones((prev) => {
+    commitZones((prev) => {
       const next = [...prev];
       next[index] = { ...next[index], name: val };
       return next;
@@ -276,7 +365,7 @@ export default function SetupPage({ products, showToast, onBack }: Props) {
   };
 
   const clearAllZones = () => {
-    setZones([]);
+    commitZones(() => []);
     setSaveState('idle');
     showToast('All zones cleared.');
   };
@@ -296,7 +385,7 @@ export default function SetupPage({ products, showToast, onBack }: Props) {
         id: `zone-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`,
         name: `${side.toUpperCase()} ${mode === 'logo' ? 'Imprint Area' : mode === 'combined' ? 'Combined Area' : 'Text Zone'}`,
       };
-      setZones((prev) => {
+      commitZones((prev) => {
         showToast(`${mode === 'logo' ? 'Imprint' : mode === 'text' ? 'Text' : 'Combined'} zone placed on ${side.toUpperCase()}.`);
         return [...prev, newZ];
       });
@@ -312,7 +401,7 @@ export default function SetupPage({ products, showToast, onBack }: Props) {
       point3d?: [number, number, number],
       normal3d?: [number, number, number]
     ) => {
-      setZones((prev) => {
+      commitZones((prev) => {
         const next = [...prev];
         // zoneIndex is the index in the filtered 3D zones array, so we need to find the corresponding zone in the full array
         const zones3D = prev.filter(z => z.source === '3d');
@@ -335,7 +424,7 @@ export default function SetupPage({ products, showToast, onBack }: Props) {
   );
 
   // ── Viewport & 2D drawing state ───────────────────────────────────────────
-  const [setupViewMode, setSetupViewMode] = useState<SetupViewMode>('both');
+  const [setupViewMode, setSetupViewMode] = useState<SetupViewMode>('2d');
   const [isDrawing2D, setIsDrawing2D] = useState(false);
   const [drawStart, setDrawStart] = useState<{ x: number; y: number } | null>(null);
   const [drawCurrent, setDrawCurrent] = useState<{ x: number; y: number } | null>(null);
@@ -344,6 +433,10 @@ export default function SetupPage({ products, showToast, onBack }: Props) {
   // ── 2D Image Drag-to-Draw Handler ──────────────────────────────────────────
   const handle2DMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
     if (!imgContainerRef.current) return;
+
+    // Clear active zone selection when clicking on the background
+    setActiveZoneIndex(null);
+
     const rect = imgContainerRef.current.getBoundingClientRect();
     const startX = ((e.clientX - rect.left) / rect.width) * 100;
     const startY = ((e.clientY - rect.top) / rect.height) * 100;
@@ -382,7 +475,7 @@ export default function SetupPage({ products, showToast, onBack }: Props) {
         actual_height: 12.0,
         name: `${currentSide.toUpperCase()} ${mode === 'logo' ? 'Imprint Area' : mode === 'combined' ? 'Combined Area' : 'Text Zone'}`
       };
-      setZones((prev) => [...prev, newZ]);
+      commitZones((prev) => [...prev, newZ]);
       setSaveState('idle');
       showToast(`Drawn 2D setup zone on ${currentSide.toUpperCase()}`);
     }
@@ -419,11 +512,13 @@ export default function SetupPage({ products, showToast, onBack }: Props) {
             point3d: z.point3d,
             normal3d: z.normal3d,
             size3d: z.size3d,
+            decoration_methods: z.decoration_methods ?? [],
           })),
         }),
       });
       const data = await res.json();
       if (data.success) {
+        setHasPersistedZones(zones.length > 0);
         setSaveState('saved');
         showToast(`${data.count} zone(s) saved.`);
       } else {
@@ -445,7 +540,7 @@ export default function SetupPage({ products, showToast, onBack }: Props) {
 
   const isSaveDisabled =
     !selectedId ||
-    zones.length === 0 ||
+    (zones.length === 0 && !hasPersistedZones) ||
     saveState === 'saving' ||
     saveState === 'saved';
 
@@ -460,8 +555,43 @@ export default function SetupPage({ products, showToast, onBack }: Props) {
 
   const zoneTypeLabel = (t: string) => t === 'logo' ? 'Imprint area' : t === 'combined' ? 'Combined area' : 'Text zone';
 
+  // ── Decoration method helpers ───────────────────────────────────────────────
+  // Pre-defined list of common decoration methods — the admin picks any subset.
+  const DECORATION_METHOD_OPTIONS = [
+    'Silkscreen / Screen Print',
+    'Pad Print',
+    '4 color Process',
+    'Embroidery',
+    'Engraving / Laser Engrave',
+    'Deboss',
+    'Emboss',
+    'Full Color',
+    'Etched',
+    'Sublimation',
+    'Heat Transfer',
+    'Digital Print',
+    'Foil Print',
+    'N/A',
+  ];
+
+  const toggleDecorationMethod = (globalIndex: number, method: string) => {
+    commitZones(prev => prev.map((z, i) => {
+      if (i !== globalIndex) return z;
+      const current = z.decoration_methods ?? [];
+      const next = current.includes(method)
+        ? current.filter(m => m !== method)
+        : [...current, method];
+      return { ...z, decoration_methods: next };
+    }));
+    setSaveState('idle');
+  };
+
   const renderZoneCard = (z: SetupZone, globalIndex: number) => (
-    <div key={globalIndex} className="sp-zone-card">
+    <div
+      key={globalIndex}
+      className={`sp-zone-card ${activeZoneIndex === globalIndex ? 'is-renaming' : ''}`}
+      onClick={() => setActiveZoneIndex(globalIndex)}
+    >
       <div className="sp-zone-card-header">
         <span className={`sp-zone-dot ${z.type}`} />
         <span className="sp-zone-title">{zoneTypeLabel(z.type)}</span>
@@ -478,12 +608,13 @@ export default function SetupPage({ products, showToast, onBack }: Props) {
           value={z.name || ''}
           onChange={(e) => updateZoneName(globalIndex, e.target.value)}
           className="pm-input pm-input-xs"
+          onFocus={() => setActiveZoneIndex(globalIndex)}
         />
       </div>
 
       <div className="sp-zone-numrow">
         <div>
-          <label className="pm-label">Angle (deg)</label>
+          <label className="pm-label">Angle</label>
           <input
             type="number"
             value={z.angle ?? 0}
@@ -510,6 +641,44 @@ export default function SetupPage({ products, showToast, onBack }: Props) {
           />
         </div>
       </div>
+
+      {/* Decoration Methods multi-select - Only for 2D zones */}
+      {z.source !== '3d' && (
+        <div className="pm-field" style={{ marginTop: 10 }}>
+          <label className="pm-label" style={{ marginBottom: 6, display: 'block' }}>Decoration Methods</label>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5 }}>
+            {DECORATION_METHOD_OPTIONS.map(method => {
+              const active = (z.decoration_methods ?? []).includes(method);
+              return (
+                <button
+                  key={method}
+                  type="button"
+                  onClick={() => toggleDecorationMethod(globalIndex, method)}
+                  style={{
+                    padding: '3px 9px',
+                    borderRadius: 20,
+                    border: `1.5px solid ${active ? '#0D6E63' : 'var(--pm-border)'}`,
+                    background: active ? '#0D6E63' : 'transparent',
+                    color: active ? '#fff' : 'var(--pm-text-muted)',
+                    fontSize: '0.68rem',
+                    fontWeight: 600,
+                    cursor: 'pointer',
+                    transition: 'all 0.15s',
+                    whiteSpace: 'nowrap',
+                  }}
+                >
+                  {method}
+                </button>
+              );
+            })}
+          </div>
+          {(z.decoration_methods ?? []).length === 0 && (
+            <p style={{ fontSize: '0.68rem', color: 'var(--pm-text-muted)', marginTop: 5 }}>
+              No methods selected — all will be allowed.
+            </p>
+          )}
+        </div>
+      )}
     </div>
   );
 
@@ -528,6 +697,28 @@ export default function SetupPage({ products, showToast, onBack }: Props) {
           </div>
         </div>
         <div className="pm-topbar-right">
+          <button
+            type="button"
+            className="pm-btn pm-btn-ghost"
+            onClick={undoZoneChange}
+            disabled={!canUndo}
+            title="Undo (Ctrl+Z)"
+            aria-label="Undo"
+          >
+            <Undo2 size={16} />
+            Undo
+          </button>
+          <button
+            type="button"
+            className="pm-btn pm-btn-ghost"
+            onClick={redoZoneChange}
+            disabled={!canRedo}
+            title="Redo (Ctrl+Y or Ctrl+Shift+Z)"
+            aria-label="Redo"
+          >
+            <Redo2 size={16} />
+            Redo
+          </button>
           <button type="button" className="pm-btn pm-btn-ghost" onClick={clearAllZones} disabled={zones.length === 0}>
             <TrashIcon />
             Clear all
@@ -565,45 +756,48 @@ export default function SetupPage({ products, showToast, onBack }: Props) {
                 </div>
               ) : (
                 <>
-                  <div className="sp-client-dropdown" ref={dropdownRef}>
-                    <button
-                      type="button"
-                      className="sp-client-dropdown-trigger"
-                      onClick={() => setPickerDropdownOpen(o => !o)}
-                    >
-                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2" /><circle cx="9" cy="7" r="4" /><path d="M23 21v-2a4 4 0 0 0-3-3.87" /><path d="M16 3.13a4 4 0 0 1 0 7.75" /></svg>
-                      <span>
-                        {pickerClientKey
-                          ? clientOptions.find(c => c.key === pickerClientKey)?.label || pickerClientKey
-                          : 'All clients'}
-                      </span>
-                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" style={{ marginLeft: 'auto', transition: 'transform 0.2s', transform: pickerDropdownOpen ? 'rotate(180deg)' : 'rotate(0deg)' }}><polyline points="6 9 12 15 18 9" /></svg>
-                    </button>
+                  {/* Client filter dropdown — only shown when there are multiple clients */}
+                  {clients.length > 1 && (
+                    <div className="sp-client-dropdown" ref={dropdownRef}>
+                      <button
+                        type="button"
+                        className="sp-client-dropdown-trigger"
+                        onClick={() => setPickerDropdownOpen(o => !o)}
+                      >
+                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2" /><circle cx="9" cy="7" r="4" /><path d="M23 21v-2a4 4 0 0 0-3-3.87" /><path d="M16 3.13a4 4 0 0 1 0 7.75" /></svg>
+                        <span>
+                          {pickerClientKey
+                            ? clientOptions.find(c => c.key === pickerClientKey)?.label || pickerClientKey
+                            : 'All clients'}
+                        </span>
+                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" style={{ marginLeft: 'auto', transition: 'transform 0.2s', transform: pickerDropdownOpen ? 'rotate(180deg)' : 'rotate(0deg)' }}><polyline points="6 9 12 15 18 9" /></svg>
+                      </button>
 
-                    {pickerDropdownOpen && (
-                      <div className="sp-client-dropdown-menu">
-                        <button
-                          type="button"
-                          className={`sp-client-option ${!pickerClientKey ? 'active' : ''}`}
-                          onClick={() => { setPickerClientKey(''); setPickerDropdownOpen(false); }}
-                        >
-                          <span>All clients</span>
-                          <span className="sp-client-option-count">{products.length}</span>
-                        </button>
-                        {clientOptions.map((c) => (
+                      {pickerDropdownOpen && (
+                        <div className="sp-client-dropdown-menu">
                           <button
-                            key={c.key}
                             type="button"
-                            className={`sp-client-option ${pickerClientKey === c.key ? 'active' : ''}`}
-                            onClick={() => { setPickerClientKey(c.key); setPickerDropdownOpen(false); }}
+                            className={`sp-client-option ${!pickerClientKey ? 'active' : ''}`}
+                            onClick={() => { setPickerClientKey(''); setPickerDropdownOpen(false); }}
                           >
-                            <span>{c.label}</span>
-                            <span className="sp-client-option-count">{c.count}</span>
+                            <span>All clients</span>
+                            <span className="sp-client-option-count">{products.length}</span>
                           </button>
-                        ))}
-                      </div>
-                    )}
-                  </div>
+                          {clientOptions.map((c) => (
+                            <button
+                              key={c.key}
+                              type="button"
+                              className={`sp-client-option ${pickerClientKey === c.key ? 'active' : ''}`}
+                              onClick={() => { setPickerClientKey(c.key); setPickerDropdownOpen(false); }}
+                            >
+                              <span>{c.label}</span>
+                              <span className="sp-client-option-count">{c.count}</span>
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
 
                   <div className="sp-picker-search">
                     <SearchIcon />
@@ -631,6 +825,10 @@ export default function SetupPage({ products, showToast, onBack }: Props) {
                               type="button"
                               className="sp-result-item"
                               onClick={() => selectProductFromPicker(p)}
+                              onMouseEnter={() => {
+                                const u = (p as any).model_3d_url || (p as any).model_3d || (p as any).tripo_model_url;
+                                if (u) prefetchGLB(resolveMediaUrl(u));
+                              }}
                             >
                               <span className="sp-result-name">{p.name}</span>
                               {!pickerClientKey && (
@@ -647,14 +845,18 @@ export default function SetupPage({ products, showToast, onBack }: Props) {
                       )}
                     </div>
                   ) : (
-                    <p className="pm-field-help sp-hint-inline">Pick a client above, or type at least 2 characters to search.</p>
+                    <p className="pm-field-help sp-hint-inline">
+                      {clients.length > 1
+                        ? 'Pick a client above, or type at least 2 characters to search.'
+                        : 'Type at least 2 characters to search products.'}
+                    </p>
                   )}
                 </>
               )}
             </div>
 
             {/* Drawing mode — compact row */}
-            <div className="sp-section">
+            <div className="sp-section" style={{ display: 'none' }}>
               <label className="pm-label">Zone mode</label>
               <div className="sp-mode-row">
                 {MODE_OPTIONS.map(opt => (
@@ -819,81 +1021,23 @@ export default function SetupPage({ products, showToast, onBack }: Props) {
                           </div>
                         )}
 
-                        {zones2D.map((z, idx) => {
+                        {zones2D.map((z) => {
                           const globalIndex = zones.indexOf(z);
                           return (
-                            <div
-                              key={idx}
-                              style={{
-                                position: 'absolute',
-                                left: `${z.x}%`,
-                                top: `${z.y}%`,
-                                width: `${z.w}%`,
-                                height: `${z.h}%`,
-                                transform: `rotate(${z.angle || 0}deg)`,
-                                background: 'rgba(13,110,99,0.06)',
-                                boxSizing: 'border-box',
-                                display: 'flex',
-                                flexDirection: 'column',
-                                justifyContent: 'space-between',
-                                padding: 4,
-                                pointerEvents: 'auto',
-                                zIndex: 10,
+                            <InteractiveZone2D
+                              key={globalIndex}
+                              zone={z}
+                              globalIndex={globalIndex}
+                              isActive={activeZoneIndex === globalIndex}
+                              onSelect={() => setActiveZoneIndex(globalIndex)}
+                              updateZone={(globalIndex, updates) => {
+                                commitZones(prev => prev.map((z, i) => i === globalIndex ? { ...z, ...updates } : z));
                               }}
-                              onMouseDown={e => e.stopPropagation()}
-                            >
-                              <CornerBrackets />
-                              {/* Zone type label */}
-                              <span style={{
-                                position: 'absolute',
-                                bottom: 5,
-                                left: '50%',
-                                transform: 'translateX(-50%)',
-                                background: 'rgba(0,0,0,0.55)',
-                                color: '#fff',
-                                fontSize: 9,
-                                fontWeight: 700,
-                                padding: '2px 6px',
-                                borderRadius: 4,
-                                whiteSpace: 'nowrap',
-                                pointerEvents: 'none',
-                                letterSpacing: '0.04em',
-                                textTransform: 'uppercase',
-                              }}>
-                                {z.type === 'logo' ? 'Imprint' : z.type === 'combined' ? 'Combined' : 'Text'}
-                                {z.name ? ` - ${z.name}` : ''}
-                              </span>
-                              {/* Delete button */}
-                              <button
-                                type="button"
-                                onMouseDown={e => e.stopPropagation()}
-                                onClick={e => { e.stopPropagation(); deleteZone(globalIndex); }}
-                                style={{
-                                  position: 'absolute',
-                                  top: 4,
-                                  right: 4,
-                                  width: 20,
-                                  height: 20,
-                                  background: 'rgba(217,45,32,0.85)',
-                                  border: 'none',
-                                  borderRadius: '50%',
-                                  color: '#fff',
-                                  cursor: 'pointer',
-                                  display: 'flex',
-                                  alignItems: 'center',
-                                  justifyContent: 'center',
-                                  fontSize: 11,
-                                  fontWeight: 700,
-                                  lineHeight: 1,
-                                  boxShadow: '0 1px 4px rgba(0,0,0,0.25)',
-                                  zIndex: 30,
-                                }}
-                                title="Delete zone"
-                                aria-label="Delete zone"
-                              >
-                                ✕
-                              </button>
-                            </div>
+                              onDelete={() => deleteZone(globalIndex)}
+                              containerRef={imgContainerRef}
+                              onDragStart={() => { isDragging2DRef.current = true; }}
+                              onDragEnd={() => { isDragging2DRef.current = false; }}
+                            />
                           );
                         })}
 
@@ -910,10 +1054,10 @@ export default function SetupPage({ products, showToast, onBack }: Props) {
                       <span>3D live viewport</span>
                     </div>
                     <div className="sp-canvas-frame sp-canvas-frame-3d sp-canvas-frame-loading">
-                      {(!imagesReady || !is3DReady) && (
+                      {!is3DReady && (
                         <div className="sp-viewport-loader sp-viewport-loader-3d" role="status" aria-live="polite">
                           <Loader2 className="sp-loader-icon" size={40} />
-                          <span>{imagesReady ? 'Preparing 3D model...' : 'Loading product assets...'}</span>
+                          <span>Preparing 3D model...</span>
                         </div>
                       )}
                       <SetupThreePreview
@@ -931,6 +1075,7 @@ export default function SetupPage({ products, showToast, onBack }: Props) {
                         onZonePlaced={handleZonePlacedFrom3D}
                         onDeleteZone={deleteZone}
                         onReady={() => setIs3DReady(true)}
+                        isDraggingZone={isDragging2DRef}
                       />
                     </div>
                     <p className="sp-viewport-hint">

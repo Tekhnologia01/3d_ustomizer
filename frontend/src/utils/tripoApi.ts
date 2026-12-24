@@ -17,10 +17,17 @@ export interface TripoTaskStatus {
  * @param textureQuality - Texture quality: 'standard', 'detailed' (HD), or 'extreme' (8K)
  * @returns Promise with task response containing task_id
  */
-export async function generateProduct3D(productId: number, textureQuality: 'standard' | 'detailed' | 'extreme' = 'standard'): Promise<{ success: boolean; task_id: string; status: string }> {
+export async function generateProduct3D(
+  productId: number,
+  textureQuality: 'standard' | 'detailed' | 'extreme' = 'standard',
+  colorVariantId?: number
+): Promise<{ success: boolean; task_id: string; status: string; color_variant_id?: number }> {
   try {
     const formData = new FormData();
     formData.append('texture_quality', textureQuality);
+    if (colorVariantId !== undefined) {
+      formData.append('color_variant_id', String(colorVariantId));
+    }
 
     const response = await apiFetch(`/api/products/${productId}/generate-3d/`, {
       method: 'POST',
@@ -117,7 +124,11 @@ export async function pollTripoTask(
  * @param productId - The product ID to associate the model with
  * @returns Promise with the stored model URL and preview URL
  */
-export async function completeTripoGeneration(taskId: string, productId: number): Promise<{ success: boolean; model_url: string; preview_url?: string; message: string }> {
+export async function completeTripoGeneration(
+  taskId: string,
+  productId: number,
+  colorVariantId?: number
+): Promise<{ success: boolean; model_url: string; preview_url?: string; message: string; color_variant_id?: number }> {
   try {
     const response = await apiFetch(`/api/tripo/complete-generation/`, {
       method: 'POST',
@@ -127,6 +138,7 @@ export async function completeTripoGeneration(taskId: string, productId: number)
       body: JSON.stringify({
         task_id: taskId,
         product_id: productId,
+        ...(colorVariantId !== undefined ? { color_variant_id: colorVariantId } : {}),
       }),
     });
 

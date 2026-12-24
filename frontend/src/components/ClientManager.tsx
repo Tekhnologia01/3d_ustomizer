@@ -13,6 +13,9 @@ type ClientFormState = {
   slug: string;
   primary_color: string;
   is_active: boolean;
+  allow_3d_view: boolean;
+  allow_video_view: boolean;
+  email: string;
 };
 
 type SortKey = 'name_asc' | 'name_desc' | 'status';
@@ -24,6 +27,9 @@ const emptyForm = (): ClientFormState => ({
   slug: '',
   primary_color: '#0D6E63',
   is_active: true,
+  allow_3d_view: true,
+  allow_video_view: true,
+  email: '',
 });
 
 export default function ClientManager({ onBack, showToast }: Props) {
@@ -33,6 +39,7 @@ export default function ClientManager({ onBack, showToast }: Props) {
   const [form, setForm] = useState<ClientFormState>(emptyForm());
   const [saving, setSaving] = useState(false);
   const [deletingId, setDeletingId] = useState<number | null>(null);
+  const [updatingAccessKey, setUpdatingAccessKey] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null);
 
   const [searchQ, setSearchQ] = useState('');
@@ -59,6 +66,9 @@ export default function ClientManager({ onBack, showToast }: Props) {
       slug: client.slug,
       primary_color: client.primary_color ?? '#0D6E63',
       is_active: client.is_active ?? true,
+      allow_3d_view: client.allow_3d_view ?? true,
+      allow_video_view: client.allow_video_view ?? true,
+      email: '',
     });
     setShowForm(true);
   };
@@ -80,6 +90,11 @@ export default function ClientManager({ onBack, showToast }: Props) {
     fd.append('slug', form.slug.trim());
     fd.append('primary_color', form.primary_color);
     fd.append('is_active', form.is_active ? 'true' : 'false');
+    fd.append('allow_3d_view', form.allow_3d_view ? 'true' : 'false');
+    fd.append('allow_video_view', form.allow_video_view ? 'true' : 'false');
+    if (!form.id && form.email.trim()) {
+      fd.append('email', form.email.trim());
+    }
 
     try {
       const res = await apiFetch(url, { method: 'POST', body: fd });
@@ -93,7 +108,13 @@ export default function ClientManager({ onBack, showToast }: Props) {
         showToast('Client updated.');
       } else {
         setClients([...clients, data]);
-        showToast('Client created.');
+        if (data.email_sent) {
+          showToast(`✓ Client created & credentials emailed to ${form.email}`);
+        } else if (data.user_created) {
+          showToast(`✓ Client & admin user created (email sending failed)`);
+        } else {
+          showToast('✓ Client created.');
+        }
       }
       resetForm();
     } catch (err) {
@@ -101,6 +122,29 @@ export default function ClientManager({ onBack, showToast }: Props) {
       showToast('Network error while saving client.');
     } finally {
       setSaving(false);
+    }
+  };
+
+  const toggleClientAccess = async (client: Client, field: 'allow_3d_view' | 'allow_video_view') => {
+    const key = `${client.id}:${field}`;
+    if (updatingAccessKey) return;
+    setUpdatingAccessKey(key);
+    try {
+      const fd = new FormData();
+      fd.append(field, client[field] === false ? 'true' : 'false');
+      const response = await apiFetch(`/api/clients/${client.id}/update/`, { method: 'POST', body: fd });
+      const data = await response.json();
+      if (!response.ok || !data.success) {
+        showToast(data.error || 'Could not update client access.');
+        return;
+      }
+      setClients(current => current.map(item => item.id === client.id ? data : item));
+      showToast(`${field === 'allow_3d_view' ? '3D' : 'Video'} view access ${data[field] ? 'enabled' : 'disabled'} for ${client.name}.`);
+    } catch (error) {
+      console.error('Could not update client view access:', error);
+      showToast('Network error while updating client access.');
+    } finally {
+      setUpdatingAccessKey(null);
     }
   };
 
@@ -225,6 +269,8 @@ export default function ClientManager({ onBack, showToast }: Props) {
                   <th className="pm-th-thumb" />
                   <th>Name</th>
                   <th>Slug</th>
+                  <th>3D View</th>
+                  <th>Video View</th>
                   <th>Status</th>
                   <th className="pm-th-actions" />
                 </tr>
@@ -239,6 +285,36 @@ export default function ClientManager({ onBack, showToast }: Props) {
                       <div className="pm-row-name">{client.name}</div>
                     </td>
                     <td className="pm-table-mono pm-table-muted">{client.slug}</td>
+                    <td>
+                      <button
+                        type="button"
+                        className={`cm-access-switch ${client.allow_3d_view !== false ? 'on' : ''}`}
+                        role="switch"
+                        aria-checked={client.allow_3d_view !== false}
+                        aria-label={`3D view access for ${client.name}`}
+                        title={`${client.allow_3d_view !== false ? 'Disable' : 'Enable'} 3D view`}
+                        disabled={updatingAccessKey !== null}
+                        onClick={() => { void toggleClientAccess(client, 'allow_3d_view'); }}
+                      >
+                        <span />
+                      </button>
+                      <span className="cm-access-state">{client.allow_3d_view !== false ? 'On' : 'Off'}</span>
+                    </td>
+                    <td>
+                      <button
+                        type="button"
+                        className={`cm-access-switch ${client.allow_video_view !== false ? 'on' : ''}`}
+                        role="switch"
+                        aria-checked={client.allow_video_view !== false}
+                        aria-label={`Video view access for ${client.name}`}
+                        title={`${client.allow_video_view !== false ? 'Disable' : 'Enable'} video view`}
+                        disabled={updatingAccessKey !== null}
+                        onClick={() => { void toggleClientAccess(client, 'allow_video_view'); }}
+                      >
+                        <span />
+                      </button>
+                      <span className="cm-access-state">{client.allow_video_view !== false ? 'On' : 'Off'}</span>
+                    </td>
                     <td>
                       <span className={`pm-tag ${client.is_active !== false ? 'pm-tag-accent' : 'pm-tag-muted'}`}>
                         {client.is_active !== false ? 'Active' : 'Inactive'}
@@ -299,7 +375,7 @@ export default function ClientManager({ onBack, showToast }: Props) {
 
       {/* ── Delete Confirmation Modal ─────────────── */}
       {confirmDeleteId !== null && (
-        <div className="pm-overlay" onClick={() => setConfirmDeleteId(null)}>
+        <div className="pm-overlay">
           <div className="pm-dialog" onClick={e => e.stopPropagation()}>
             <div className="pm-dialog-icon danger"><TrashIcon /></div>
             <h2>Delete this client?</h2>
@@ -320,7 +396,7 @@ export default function ClientManager({ onBack, showToast }: Props) {
 
       {/* ── Create / Edit Form Modal ──────────────── */}
       {showForm && (
-        <div className="pm-overlay" onClick={resetForm}>
+        <div className="pm-overlay">
           <div className="pm-modal" onClick={e => e.stopPropagation()}>
             <div className="pm-modal-header">
               <h2>{form.id ? 'Edit client' : 'New client'}</h2>
@@ -353,6 +429,19 @@ export default function ClientManager({ onBack, showToast }: Props) {
                   />
                   <p className="pm-field-help">Used in embed URLs and product assignment.</p>
                 </div>
+                {!form.id && (
+                  <div className="pm-field">
+                    <label className="pm-label">Admin Email (Optional)</label>
+                    <input
+                      type="email"
+                      className="pm-input"
+                      value={form.email}
+                      onChange={e => setForm(prev => ({ ...prev, email: e.target.value }))}
+                      placeholder="admin@client.com"
+                    />
+                    <p className="pm-field-help">If provided, an admin user will be created and credentials emailed automatically.</p>
+                  </div>
+                )}
                 <div className="pm-field">
                   <label className="pm-label">Primary color</label>
                   <div className="cm-color-row">
@@ -368,6 +457,38 @@ export default function ClientManager({ onBack, showToast }: Props) {
                       onChange={e => setForm(prev => ({ ...prev, primary_color: e.target.value }))}
                     />
                   </div>
+                </div>
+                <div className="pm-field cm-access-fields">
+                  <div>
+                    <span className="pm-label">3D View access</span>
+                    <p className="pm-field-help">Allow this client to use the 3D view.</p>
+                  </div>
+                  <button
+                    type="button"
+                    className={`cm-access-switch ${form.allow_3d_view ? 'on' : ''}`}
+                    role="switch"
+                    aria-checked={form.allow_3d_view}
+                    aria-label="3D View access"
+                    onClick={() => setForm(prev => ({ ...prev, allow_3d_view: !prev.allow_3d_view }))}
+                  >
+                    <span />
+                  </button>
+                </div>
+                <div className="pm-field cm-access-fields">
+                  <div>
+                    <span className="pm-label">Video View access</span>
+                    <p className="pm-field-help">Allow this client to use the Video View.</p>
+                  </div>
+                  <button
+                    type="button"
+                    className={`cm-access-switch ${form.allow_video_view ? 'on' : ''}`}
+                    role="switch"
+                    aria-checked={form.allow_video_view}
+                    aria-label="Video View access"
+                    onClick={() => setForm(prev => ({ ...prev, allow_video_view: !prev.allow_video_view }))}
+                  >
+                    <span />
+                  </button>
                 </div>
                 <div className="pm-field">
                   <button
@@ -566,6 +687,14 @@ const CM_STYLES = `
 /* Client-specific: color picker row + active switch */
 .cm-color-row { display: flex; gap: 8px; align-items: center; }
 .cm-color-input { width: 42px; height: 38px; padding: 2px; border: 1px solid var(--pm-border); border-radius: var(--pm-radius-sm); background: var(--pm-surface); cursor: pointer; flex-shrink: 0; }
+.cm-access-switch { display: inline-flex; align-items: center; width: 36px; height: 21px; padding: 2px; border: 0; border-radius: 20px; background: var(--pm-border-strong); vertical-align: middle; transition: background .15s; }
+.cm-access-switch.on { background: var(--pm-accent); }
+.cm-access-switch span { display: block; width: 17px; height: 17px; border-radius: 50%; background: #fff; box-shadow: 0 1px 2px rgba(16,24,40,0.25); transition: transform .15s; }
+.cm-access-switch.on span { transform: translateX(15px); }
+.cm-access-switch:disabled { opacity: .5; cursor: wait; }
+.cm-access-state { margin-left: 6px; color: var(--pm-text-muted); font-size: .75rem; }
+.cm-access-fields { flex-direction: row; align-items: center; justify-content: space-between; gap: 12px; }
+.cm-access-fields .pm-field-help { margin-top: 2px; }
 .pm-field:has(.cm-active-switch) { flex-direction: row; align-items: center; gap: 10px; }
 .cm-active-switch.sp-switch { position: relative; width: 36px; height: 21px; border-radius: 20px; background: var(--pm-border-strong); border: none; flex-shrink: 0; transition: background .15s; padding: 0; }
 .cm-active-switch.sp-switch.on { background: var(--pm-accent); }

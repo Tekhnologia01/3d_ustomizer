@@ -3,6 +3,11 @@ import time
 import os
 import re
 import logging
+import base64
+import io
+import ipaddress
+import socket
+import zipfile
 from urllib.parse import urljoin, urlparse
 from django.shortcuts import render, get_object_or_404
 from django.http import JsonResponse
@@ -13,6 +18,15 @@ from django.core.files.base import ContentFile
 from rest_framework_simplejwt.authentication import JWTAuthentication
 from rest_framework.exceptions import AuthenticationFailed
 from .models import Product, ProductColor, ProductFamily, DesignZone, Client, DesignSubmission, GeneratedModelHistory
+from .views_video import (
+    generate_embedded_product_video,
+    generate_product_video,
+    get_embedded_product_video_status,
+    get_product_video_status,
+    generate_customer_product_video,
+    list_customer_product_videos,
+    get_customer_product_video_status,
+)
 
 def get_user_from_jwt(request):
     try:
@@ -24,8 +38,8 @@ def get_user_from_jwt(request):
     return None
 
 
-def serialize_product_colors(product):
-    return [{
+def serialize_product_colors(product, include_3d=True, include_video=True):
+    colors = [{
         'id': color.id,
         'name': color.name,
         'hex_code': color.hex_code,
@@ -34,38 +48,57 @@ def serialize_product_colors(product):
         'left_image_url': color.image_url_for('left'),
         'right_image_url': color.image_url_for('right'),
         'top_image_url': color.image_url_for('top'),
+        'model_3d_url': color.get_model_3d_url if include_3d else None,
+        'tripo_model_url': color.tripo_model_url if include_3d else None,
+        'tripo_job_id': color.tripo_job_id,
+        'tripo_status': color.tripo_status,
+        'gemini_video_url': color.gemini_video.url if color.gemini_video and include_video else None,
+        'gemini_video_status': (color.gemini_video_status or None) if include_video else None,
+        'gemini_video_error': color.gemini_video_error if include_video else None,
     } for color in product.color_variants.filter(is_active=True)]
+    return colors
+
+
+def _optional_color_value(value):
+    normalized = str(value).strip() if value is not None else ''
+    return None if normalized.lower() in {'', 'none', 'null', 'undefined'} else normalized
 
 
 def save_product_colors(product, raw_colors, files=None, replace=True):
     if raw_colors is None:
         return
     colors = json.loads(raw_colors or '[]')
-    if replace:
-        product.color_variants.all().delete()
+    retained_ids = set()
     for index, item in enumerate(colors):
         name = str(item.get('name', '')).strip()
         if not name:
             continue
-        color, _ = ProductColor.objects.update_or_create(
-            product=product,
-            name=name,
-            defaults={
-                'hex_code': str(item.get('hex_code', '')).strip() or None,
-                'image_url': str(item.get('image_url', '')).strip() or None,
-                'back_image_url': str(item.get('back_image_url', '')).strip() or None,
-                'left_image_url': str(item.get('left_image_url', '')).strip() or None,
-                'right_image_url': str(item.get('right_image_url', '')).strip() or None,
-                'top_image_url': str(item.get('top_image_url', '')).strip() or None,
-            },
-        )
+        color_id = item.get('id')
+        color = None
+        if color_id:
+            color = product.color_variants.filter(pk=color_id).first()
+        if color is None:
+            color = product.color_variants.filter(name=name).first()
+        if color is None:
+            color = ProductColor(product=product)
+
+        color.name = name
+        color.hex_code = _optional_color_value(item.get('hex_code'))
+        color.image_url = _optional_color_value(item.get('image_url'))
+        color.back_image_url = _optional_color_value(item.get('back_image_url'))
+        color.left_image_url = _optional_color_value(item.get('left_image_url'))
+        color.right_image_url = _optional_color_value(item.get('right_image_url'))
+        color.top_image_url = _optional_color_value(item.get('top_image_url'))
         for side in ('front', 'back', 'left', 'right', 'top'):
             upload = files.get(f'color_{index}_{"image" if side == "front" else f"{side}_image"}') if files else None
             if upload:
                 setattr(color, 'image' if side == 'front' else f'{side}_image', upload)
                 setattr(color, 'image_url' if side == 'front' else f'{side}_image_url', '')
-        if files:
-            color.save()
+        color.save()
+        retained_ids.add(color.id)
+
+    if replace:
+        product.color_variants.exclude(pk__in=retained_ids).delete()
 import requests
 from django.conf import settings
 
@@ -152,6 +185,8 @@ def save_zones(request):
 def get_zones(request, pk):
     """API: Return product info + its design zones, side images, and shape type."""
     product = get_object_or_404(Product, pk=pk)
+    download_external_product_images(product)
+    download_external_color_images(product)
     zones_qs = product.zones.all()
     if not zones_qs.exists() and product.family:
         zones_qs = product.family.zones.all()
@@ -168,7 +203,11 @@ def get_zones(request, pk):
         'model_3d': product.get_model_3d_url,
         'model_3d_url': product.get_model_3d_url,
         'zones': zones,
-        'color_variants': serialize_product_colors(product),
+        'color_variants': serialize_product_colors(
+            product,
+            include_3d=not product.client or product.client.allow_3d_view,
+            include_video=not product.client or product.client.allow_video_view,
+        ),
     })
 
 
@@ -211,7 +250,7 @@ def customize(request, pk):
 @require_GET
 def api_products(request):
     """API: Return list of all active products."""
-    products_qs = Product.objects.filter(is_active=True).select_related('material').prefetch_related(
+    products_qs = Product.objects.filter(is_active=True).select_related('material', 'client', 'family').prefetch_related(
         'available_imprint_methods', 'material__compatible_methods'
     )
     
@@ -250,14 +289,20 @@ def api_products(request):
         'left_image_url': p.get_left_image_url,
         'right_image_url': p.get_right_image_url,
         'top_image_url': p.get_top_image_url,
-        'model_3d': p.get_model_3d_url,
-        'model_3d_url': p.get_model_3d_url,
+        'model_3d': p.get_model_3d_url if not p.client or p.client.allow_3d_view else None,
+        'model_3d_url': p.get_model_3d_url if not p.client or p.client.allow_3d_view else None,
         'external_product_url': p.external_product_url,
         'external_product_id': p.external_product_id,
         'embed_token': p.embed_token,
         'tripo_job_id': p.tripo_job_id,
-        'tripo_model_url': p.tripo_model_url,
+        'tripo_model_url': p.tripo_model_url if not p.client or p.client.allow_3d_view else None,
         'tripo_status': p.tripo_status,
+        'gemini_video_url': p.gemini_video.url if p.gemini_video and (not p.client or p.client.allow_video_view) else None,
+        'gemini_video_status': (p.gemini_video_status or None) if not p.client or p.client.allow_video_view else None,
+        'gemini_video_error': (p.gemini_video_error or None) if not p.client or p.client.allow_video_view else None,
+        'gemini_video_public_generation_used': p.gemini_video_public_generation_used,
+        'allow_3d_view': p.client.allow_3d_view if p.client else True,
+        'allow_video_view': p.client.allow_video_view if p.client else True,
         'material': p.material.name if p.material else None,
         'client_slug': p.client.slug if p.client else None,
         'family_key': p.family.family_key if p.family else None,
@@ -265,12 +310,17 @@ def api_products(request):
         'color_name': p.color_name,
         'color_hex': p.color_hex,
         'imprint_methods': get_imprint_methods(p),
-        'color_variants': serialize_product_colors(p),
+        'color_variants': serialize_product_colors(
+            p,
+            include_3d=not p.client or p.client.allow_3d_view,
+            include_video=not p.client or p.client.allow_video_view,
+        ),
         'model_history': [{
             'id': h.id,
             'url': h.model_3d.url if h.model_3d else h.tripo_model_url,
             'created_at': h.created_at.isoformat()
-        } for h in (p.model_history.all() if hasattr(p, 'model_history') else [])],
+        } for h in (p.model_history.all() if hasattr(p, 'model_history') else [])]
+        if not p.client or p.client.allow_3d_view else [],
     } for p in products_qs]
     return JsonResponse(products, safe=False)
 
@@ -292,6 +342,8 @@ def api_clients(request):
         'primary_color': c.primary_color,
         'logo_url': c.logo.url if c.logo else None,
         'is_active': c.is_active,
+        'allow_3d_view': c.allow_3d_view,
+        'allow_video_view': c.allow_video_view,
     } for c in clients_qs]
     return JsonResponse(clients, safe=False)
 
@@ -312,6 +364,8 @@ def create_client(request):
         slug = request.POST.get('slug', '').strip() or slugify(name)
         primary_color = request.POST.get('primary_color', '#6c63ff').strip() or '#6c63ff'
         is_active = request.POST.get('is_active', 'true').lower() in ('true', '1', 'yes')
+        allow_3d_view = request.POST.get('allow_3d_view', 'true').lower() in ('true', '1', 'yes')
+        allow_video_view = request.POST.get('allow_video_view', 'true').lower() in ('true', '1', 'yes')
         email = request.POST.get('email', '').strip()
 
         if not name:
@@ -320,7 +374,14 @@ def create_client(request):
         if Client.objects.filter(slug=slug).exists():
             return JsonResponse({'error': 'Client slug already exists.'}, status=400)
 
-        client = Client.objects.create(name=name, slug=slug, primary_color=primary_color, is_active=is_active)
+        client = Client.objects.create(
+            name=name,
+            slug=slug,
+            primary_color=primary_color,
+            is_active=is_active,
+            allow_3d_view=allow_3d_view,
+            allow_video_view=allow_video_view,
+        )
         
         email_sent = False
         user_created = False
@@ -389,6 +450,8 @@ The Neura 3D Team
             'primary_color': client.primary_color,
             'logo_url': client.logo.url if client.logo else None,
             'is_active': client.is_active,
+            'allow_3d_view': client.allow_3d_view,
+            'allow_video_view': client.allow_video_view,
             'user_created': user_created,
             'email_sent': email_sent
         })
@@ -413,6 +476,8 @@ def update_client(request, pk):
         slug = request.POST.get('slug', '').strip()
         primary_color = request.POST.get('primary_color', '').strip()
         is_active = request.POST.get('is_active')
+        allow_3d_view = request.POST.get('allow_3d_view')
+        allow_video_view = request.POST.get('allow_video_view')
 
         if name:
             client.name = name
@@ -424,6 +489,10 @@ def update_client(request, pk):
             client.primary_color = primary_color
         if is_active is not None:
             client.is_active = is_active.lower() in ('true', '1', 'yes')
+        if allow_3d_view is not None:
+            client.allow_3d_view = allow_3d_view.lower() in ('true', '1', 'yes')
+        if allow_video_view is not None:
+            client.allow_video_view = allow_video_view.lower() in ('true', '1', 'yes')
 
         client.save()
         return JsonResponse({
@@ -434,6 +503,8 @@ def update_client(request, pk):
             'primary_color': client.primary_color,
             'logo_url': client.logo.url if client.logo else None,
             'is_active': client.is_active,
+            'allow_3d_view': client.allow_3d_view,
+            'allow_video_view': client.allow_video_view,
         })
     except Exception as e:
         return JsonResponse({'error': str(e)}, status=400)
@@ -472,7 +543,7 @@ def download_external_image(product, image_url, side='image'):
     Downloads an external image URL and saves it locally (e.g. to product.image)
     so it is served directly from the server disk, avoiding CORS & 403 hotlink blocks.
     """
-    if not image_url or not str(image_url).strip().startswith('http'):
+    if not image_url:
         return False
     try:
         field_obj = getattr(product, side, None)
@@ -488,7 +559,45 @@ def download_external_image(product, image_url, side='image'):
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
             'Accept': 'image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8',
         }
-        resp = requests.get(url, headers=headers, timeout=15)
+        resp = None
+        for _ in range(6):
+            parsed_url = urlparse(url)
+            if (
+                parsed_url.scheme not in {'http', 'https'}
+                or not parsed_url.hostname
+                or parsed_url.username
+                or parsed_url.password
+                or parsed_url.port not in {None, 80, 443}
+            ):
+                return False
+            try:
+                try:
+                    addresses = [ipaddress.ip_address(parsed_url.hostname)]
+                except ValueError:
+                    addresses = [
+                        ipaddress.ip_address(record[4][0])
+                        for record in socket.getaddrinfo(
+                            parsed_url.hostname,
+                            parsed_url.port or (443 if parsed_url.scheme == 'https' else 80),
+                            type=socket.SOCK_STREAM,
+                        )
+                    ]
+            except (OSError, ValueError):
+                return False
+            if not addresses or any(not address.is_global for address in addresses):
+                return False
+
+            resp = requests.get(url, headers=headers, timeout=15, allow_redirects=False)
+            if not resp.is_redirect:
+                break
+            redirect_url = resp.headers.get('Location')
+            resp.close()
+            if not redirect_url:
+                return False
+            url = urljoin(url, redirect_url)
+        else:
+            return False
+
         resp.raise_for_status()
 
         content_type = resp.headers.get('Content-Type', '').lower()
@@ -508,6 +617,29 @@ def download_external_image(product, image_url, side='image'):
     except Exception as e:
         logger.warning(f"Could not download external image for product {product.id} ({side}): {e}")
     return False
+
+
+def download_external_color_images(product):
+    for color in product.color_variants.all():
+        for side in ('front', 'back', 'left', 'right', 'top'):
+            image_field = 'image' if side == 'front' else f'{side}_image'
+            url_field = 'image_url' if side == 'front' else f'{side}_image_url'
+            image_url = getattr(color, url_field)
+            if image_url and image_url.startswith('http') and not getattr(color, image_field):
+                download_external_image(color, image_url, image_field)
+
+
+def download_external_product_images(product):
+    side_urls = {
+        'image': product.image_url,
+        'back_image': product.back_image_url,
+        'left_image': product.left_image_url,
+        'right_image': product.right_image_url,
+        'top_image': product.top_image_url,
+    }
+    for side, image_url in side_urls.items():
+        if image_url and image_url.startswith('http') and not getattr(product, side):
+            download_external_image(product, image_url, side)
 
 
 @csrf_exempt
@@ -698,18 +830,10 @@ def create_product(request):
             p.save()
 
         save_product_colors(p, request.POST.get('color_variants'), request.FILES)
+        download_external_color_images(p)
 
-        # Auto-download external HTTP image URLs locally to prevent CORS/403 hotlinking issues
-        side_urls = {
-            'image': p.image_url,
-            'back_image': p.back_image_url,
-            'left_image': p.left_image_url,
-            'right_image': p.right_image_url,
-            'top_image': p.top_image_url,
-        }
-        for side, url_val in side_urls.items():
-            if url_val and url_val.startswith('http') and not getattr(p, side):
-                download_external_image(p, url_val, side)
+        # Cache external images locally to avoid browser CORS and hotlink restrictions.
+        download_external_product_images(p)
 
         return JsonResponse({
             'success': True,
@@ -919,18 +1043,10 @@ def update_product(request, pk):
 
         if 'color_variants' in request.POST:
             save_product_colors(p, request.POST.get('color_variants'), request.FILES)
+            download_external_color_images(p)
 
-        # Auto-download external HTTP image URLs locally to prevent CORS/403 hotlinking issues
-        side_urls = {
-            'image': p.image_url,
-            'back_image': p.back_image_url,
-            'left_image': p.left_image_url,
-            'right_image': p.right_image_url,
-            'top_image': p.top_image_url,
-        }
-        for side, url_val in side_urls.items():
-            if url_val and url_val.startswith('http') and not getattr(p, side):
-                download_external_image(p, url_val, side)
+        # Cache external images locally to avoid browser CORS and hotlink restrictions.
+        download_external_product_images(p)
 
         return JsonResponse({
             'success': True,
@@ -985,7 +1101,11 @@ def delete_product(request, pk):
             if not profile or not profile.client or p.client != profile.client:
                 return JsonResponse({'error': 'Unauthorized to delete this product.'}, status=403)
                 
+        video_storage = p.gemini_video.storage if p.gemini_video else None
+        video_name = p.gemini_video.name if p.gemini_video else None
         p.delete()
+        if video_storage and video_name:
+            video_storage.delete(video_name)
         return JsonResponse({'success': True})
     except Exception as e:
         return JsonResponse({'error': str(e)}, status=400)
@@ -1075,6 +1195,61 @@ def _generate_tripo_from_url(image_url, texture_quality='standard'):
             os.unlink(tmp_path)
 
 
+def _start_color_variant_generation(color, texture_quality):
+    from customizer.services.tripo import TripoService
+    import logging
+    import os
+
+    logger = logging.getLogger(__name__)
+    image_paths = {}
+    for side in ('front', 'left', 'back', 'right'):
+        image_field = getattr(color, 'image' if side == 'front' else f'{side}_image')
+        if not image_field:
+            continue
+        try:
+            path = image_field.path
+        except (NotImplementedError, ValueError):
+            continue
+        if os.path.isfile(path):
+            image_paths[side] = path
+
+    try:
+        if 'front' in image_paths:
+            if len(image_paths) > 1:
+                task_id = TripoService.generate_from_multiview(
+                    image_paths,
+                    texture_quality=texture_quality,
+                )
+            else:
+                task_id = TripoService.generate_from_local_file(
+                    image_paths['front'],
+                    texture_quality=texture_quality,
+                )
+        else:
+            image_url = color.image_url_for('front')
+            if not image_url or not image_url.lower().startswith(('http://', 'https://')):
+                return JsonResponse(
+                    {'error': f'{color.name} needs a saved front image before generating its 3D model.'},
+                    status=400,
+                )
+            task_id = _generate_tripo_from_url(image_url, texture_quality=texture_quality)
+
+        color.tripo_job_id = task_id
+        color.tripo_status = 'pending'
+        color.save(update_fields=['tripo_job_id', 'tripo_status'])
+        return JsonResponse({
+            'success': True,
+            'task_id': task_id,
+            'status': 'pending',
+            'color_variant_id': color.id,
+        })
+    except Exception as error:
+        logger.exception('Tripo generation failed for color variant %s', color.id)
+        color.tripo_status = 'failed'
+        color.save(update_fields=['tripo_status'])
+        return JsonResponse({'error': f'Tripo API error: {error}'}, status=400)
+
+
 @csrf_exempt
 @require_POST
 def generate_product_3d(request, pk):
@@ -1089,6 +1264,12 @@ def generate_product_3d(request, pk):
             profile = getattr(request.user, 'profile', None)
             if not profile or not profile.client or p.client != profile.client:
                 return JsonResponse({'error': 'Unauthorized'}, status=403)
+
+        color_variant_id = request.POST.get('color_variant_id')
+        if color_variant_id:
+            color = get_object_or_404(ProductColor, pk=color_variant_id, product=p)
+            texture_quality = request.POST.get('texture_quality', 'standard')
+            return _start_color_variant_generation(color, texture_quality)
                 
         # Get texture quality from request (default: standard)
         texture_quality = request.POST.get('texture_quality', 'standard')
@@ -1494,6 +1675,7 @@ def complete_tripo_generation(request):
     This should be called when the task status is 'success'
     Downloads both the model_url and rendered_image_url (preview thumbnail)
     """
+    color_variant = None
     try:
         from customizer.services.tripo import TripoService
         import os
@@ -1504,6 +1686,7 @@ def complete_tripo_generation(request):
         data = json.loads(request.body)
         task_id = data.get('task_id')
         product_id = data.get('product_id')
+        color_variant_id = data.get('color_variant_id')
         
         if not task_id or not product_id:
             return JsonResponse({'error': 'task_id and product_id are required'}, status=400)
@@ -1522,6 +1705,14 @@ def complete_tripo_generation(request):
         
         # Get the product
         product = get_object_or_404(Product, pk=product_id)
+        if color_variant_id:
+            color_variant = get_object_or_404(
+                ProductColor,
+                pk=color_variant_id,
+                product=product,
+            )
+            if color_variant.tripo_job_id != task_id:
+                return JsonResponse({'error': 'Task does not match this color variant'}, status=409)
         model_owner = product.family if product.family and not product.family.get_model_3d_url() else product
         
         # Download the model file with retry logic
@@ -1549,6 +1740,23 @@ def complete_tripo_generation(request):
             model_temp_path = temp_file.name
         
         try:
+            if color_variant:
+                with open(model_temp_path, 'rb') as model_file:
+                    color_variant.model_3d.save(
+                        f'{product.id}_color_{color_variant.id}_3d.glb',
+                        File(model_file),
+                        save=False,
+                    )
+                color_variant.tripo_model_url = model_url
+                color_variant.tripo_status = 'success'
+                color_variant.save(update_fields=['model_3d', 'tripo_model_url', 'tripo_status'])
+                return JsonResponse({
+                    'success': True,
+                    'model_url': color_variant.get_model_3d_url,
+                    'color_variant_id': color_variant.id,
+                    'message': 'Color-specific 3D model downloaded and stored successfully',
+                })
+
             # Save the first family-linked model on the family so every color
             # variant can reuse it without another Tripo generation.
             with open(model_temp_path, 'rb') as f:
@@ -1594,6 +1802,9 @@ def complete_tripo_generation(request):
         import logging
         logger = logging.getLogger(__name__)
         logger.error(f"Error completing Tripo generation: {e}")
+        if color_variant:
+            color_variant.tripo_status = 'failed'
+            color_variant.save(update_fields=['tripo_status'])
         return JsonResponse({'error': str(e)}, status=500)
 
 @require_POST
@@ -1670,16 +1881,41 @@ def create_design_submission(request):
         return JsonResponse({'error': 'POST required'}, status=405)
 
     try:
+        try:
+            auth_tuple = JWTAuthentication().authenticate(request)
+        except AuthenticationFailed:
+            return JsonResponse({'error': 'Please sign in to save this design.'}, status=401)
+        if not auth_tuple:
+            return JsonResponse({'error': 'Please sign in to save this design.'}, status=401)
+        user, _ = auth_tuple
+
         data = json.loads(request.body)
         client_slug = data.get('clientSlug')
         product_id = data.get('productId')
 
         client = Client.objects.filter(slug=client_slug, is_active=True).first() if client_slug else None
         product = Product.objects.filter(pk=product_id, is_active=True).first() if product_id else None
+        if not product:
+            return JsonResponse({'error': 'Product not found.'}, status=404)
+        if product.client_id != (client.id if client else None):
+            return JsonResponse({'error': 'The product does not belong to this storefront.'}, status=403)
+
+        profile = getattr(user, 'profile', None)
+        if user.is_staff or user.is_superuser:
+            if profile and profile.client_id and profile.client_id != product.client_id:
+                return JsonResponse({'error': 'You cannot save designs for this storefront.'}, status=403)
+        elif (
+            not profile
+            or profile.role != 'end_user'
+            or not product.client_id
+            or profile.client_id != product.client_id
+        ):
+            return JsonResponse({'error': 'You cannot save designs for this storefront.'}, status=403)
 
         submission = DesignSubmission.objects.create(
             client=client,
             product=product,
+            user=user,
             product_name=data.get('productName', '') or (product.name if product else ''),
             design_preview_url=data.get('designPreviewUrl'),
             pdf_spec_sheet_url=data.get('pdfSpecSheetDataUrl'),
@@ -1706,13 +1942,18 @@ def list_product_submissions(request, pk):
         if not profile or not profile.client or p.client != profile.client:
             return JsonResponse({'error': 'Unauthorized'}, status=403)
             
-    submissions = DesignSubmission.objects.filter(product_id=pk).order_by('-created_at')
+    submissions = DesignSubmission.objects.filter(product_id=pk).select_related(
+        'client', 'user'
+    ).order_by('-created_at')
     data = []
     for s in submissions:
         data.append({
             'id': s.id,
             'product_name': s.product_name,
             'client': s.client.slug if s.client else None,
+            'customer_email': s.user.email if s.user else None,
+            'customer_name': s.user.get_full_name() if s.user else None,
+            'customer_id': s.user_id,
             'color_name': s.color_name,
             'color_hex': s.color_hex,
             'imprint_method': s.imprint_method,
@@ -1728,7 +1969,6 @@ def list_product_submissions(request, pk):
 @require_GET
 def download_submission_pdf(request, pk):
     """Admin-only: Serve a stored base64 PDF data URL as a downloadable PDF file."""
-    import base64
     submission = get_object_or_404(DesignSubmission, pk=pk)
     
     if hasattr(request, 'user') and not getattr(request.user, 'is_superuser', False):
@@ -1750,10 +1990,57 @@ def download_submission_pdf(request, pk):
         return JsonResponse({'error': 'Invalid PDF data stored.'}, status=400)
 
     safe_name = submission.product_name.replace(' ', '_') or 'design'
-    filename = f"{safe_name}_proof_{submission.created_at.strftime('%Y-%m-%d')}.pdf"
+    safe_name = ''.join(character if character.isalnum() or character in '-_' else '_' for character in safe_name)
+    customer_reference = f"CUS-{submission.user_id:04d}" if submission.user_id else "GUEST"
+    filename = f"{customer_reference}_{safe_name}_proof_{submission.created_at.strftime('%Y-%m-%d')}.pdf"
 
     response = HttpResponse(pdf_bytes, content_type='application/pdf')
     response['Content-Disposition'] = f'attachment; filename="{filename}"'
+    return response
+
+
+@require_GET
+def download_product_submission_pdfs(request, pk):
+    """Admin-only: Download all available submission PDFs for a product as a ZIP."""
+    product = get_object_or_404(Product, pk=pk)
+    if hasattr(request, 'user') and not getattr(request.user, 'is_superuser', False):
+        profile = getattr(request.user, 'profile', None)
+        if not profile or not profile.client or product.client != profile.client:
+            return JsonResponse({'error': 'Unauthorized'}, status=403)
+
+    submissions = DesignSubmission.objects.filter(
+        product_id=pk,
+        pdf_spec_sheet_url__isnull=False,
+    ).exclude(pdf_spec_sheet_url='').order_by('created_at', 'pk')
+    if not submissions.exists():
+        return JsonResponse({'error': 'No PDFs are available for this product.'}, status=404)
+
+    archive = io.BytesIO()
+    try:
+        with zipfile.ZipFile(archive, 'w', compression=zipfile.ZIP_DEFLATED) as pdf_archive:
+            for submission in submissions:
+                data_url = submission.pdf_spec_sheet_url
+                encoded_pdf = data_url.split(',', 1)[1] if ',' in data_url else data_url
+                pdf_bytes = base64.b64decode(encoded_pdf, validate=True)
+                customer_reference = f"CUS-{submission.user_id:04d}" if submission.user_id else "GUEST"
+                safe_name = ''.join(
+                    character if character.isalnum() or character in '-_' else '_'
+                    for character in (submission.product_name or 'design').replace(' ', '_')
+                ) or 'design'
+                filename = (
+                    f"{customer_reference}_{safe_name}_proof_"
+                    f"{submission.created_at.strftime('%Y-%m-%d')}_{submission.pk}.pdf"
+                )
+                pdf_archive.writestr(filename, pdf_bytes)
+    except (ValueError, zipfile.BadZipFile):
+        return JsonResponse({'error': 'A submission contains invalid PDF data; no archive was created.'}, status=400)
+
+    safe_product_name = ''.join(
+        character if character.isalnum() or character in '-_' else '_'
+        for character in product.name.replace(' ', '_')
+    ) or f'product-{product.pk}'
+    response = HttpResponse(archive.getvalue(), content_type='application/zip')
+    response['Content-Disposition'] = f'attachment; filename="{safe_product_name}-pdfs.zip"'
     return response
 
 

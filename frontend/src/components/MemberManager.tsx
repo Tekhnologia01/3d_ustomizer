@@ -6,6 +6,7 @@ interface Member {
     username: string;
     email: string;
     is_superuser: boolean;
+    client_name?: string | null;
 }
 
 interface MemberManagerProps {
@@ -458,17 +459,33 @@ export default function MemberManager({ onBack, showToast }: MemberManagerProps)
     const [newEmail, setNewEmail] = useState('');
     const [confirmDeleteMember, setConfirmDeleteMember] = useState<{ id: number, username: string } | null>(null);
     const [currentUser, setCurrentUser] = useState<{ is_superuser: boolean } | null>(null);
+    const [clients, setClients] = useState<{ id: number; name: string }[]>([]);
+    const [selectedClient, setSelectedClient] = useState('');
 
     useEffect(() => {
         fetchCurrentUser();
         fetchMembers();
+        fetchClients();
     }, []);
+
+    const fetchClients = async () => {
+        try {
+            const res = await apiFetch('/api/clients/');
+            if (res.ok) {
+                const data = await res.json();
+                setClients(Array.isArray(data) ? data : []);
+            }
+        } catch (err) {
+            console.error(err);
+        }
+    };
 
     const fetchCurrentUser = async () => {
         try {
             const res = await apiFetch('/api/auth/me/');
             if (res.ok) {
                 const data = await res.json();
+                console.log({ data })
                 setCurrentUser(data);
             }
         } catch (err) {
@@ -497,15 +514,20 @@ export default function MemberManager({ onBack, showToast }: MemberManagerProps)
             const res = await apiFetch('/api/members/add/', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ username: newUsername, email: newEmail })
+                body: JSON.stringify({
+                    username: newUsername,
+                    email: newEmail,
+                    client_id: selectedClient || null
+                })
             });
             const data = await res.json();
             if (res.ok) {
                 showToast(data.email_sent
                     ? `✓ Invitation sent to ${newEmail}`
-                    : `✓ Member added (email not sent — check email config)`);
+                    : `✓ Member added (email not sent)`);
                 setNewUsername('');
                 setNewEmail('');
+                setSelectedClient('');
                 fetchMembers();
             } else {
                 showToast(data.error || 'Failed to add member');
@@ -580,7 +602,7 @@ export default function MemberManager({ onBack, showToast }: MemberManagerProps)
                                 required
                             />
                         </div>
-                        <div className="mm-form-field" style={{ flex: 1.6 }}>
+                        <div className="mm-form-field">
                             <label>Email Address</label>
                             <input
                                 type="email"
@@ -590,6 +612,7 @@ export default function MemberManager({ onBack, showToast }: MemberManagerProps)
                                 required
                             />
                         </div>
+
                         <button type="submit" className="mm-invite-btn" disabled={isAdding}>
                             {isAdding ? (
                                 <><span className="mm-btn-spinner" /> Sending...</>
@@ -598,7 +621,6 @@ export default function MemberManager({ onBack, showToast }: MemberManagerProps)
                             )}
                         </button>
                     </form>
-
                 </div>
 
                 {/* Members table */}
@@ -649,6 +671,11 @@ export default function MemberManager({ onBack, showToast }: MemberManagerProps)
                                             <span className={`mm-role-badge ${member.is_superuser ? 'superadmin' : 'staff'}`}>
                                                 {member.is_superuser ? '👑 Super Admin' : '🛡 Staff'}
                                             </span>
+                                            {member.client_name && (
+                                                <div style={{ fontSize: '0.75rem', color: '#6b7280', marginTop: '4px' }}>
+                                                    🏢 {member.client_name}
+                                                </div>
+                                            )}
                                         </td>
                                         <td>
                                             {(!member.is_superuser || currentUser?.is_superuser) ? (
@@ -672,7 +699,7 @@ export default function MemberManager({ onBack, showToast }: MemberManagerProps)
 
             {/* Delete Member Confirmation Modal */}
             {confirmDeleteMember && (
-                <div className="pm-overlay" style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.5)', zIndex: 1000, display: 'flex', alignItems: 'center', justifyContent: 'center' }} onClick={() => setConfirmDeleteMember(null)}>
+                <div className="pm-overlay" style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.5)', zIndex: 1000, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
                     <div className="pm-confirm" style={{ background: '#fff', borderRadius: '12px', padding: '24px', maxWidth: '400px', width: '90%', boxShadow: '0 20px 25px -5px rgba(0,0,0,0.1)' }} onClick={e => e.stopPropagation()}>
                         <div className="pm-confirm-icon" style={{ width: '40px', height: '40px', borderRadius: '50%', background: '#fee2e2', color: '#dc2626', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '1.2rem', marginBottom: '16px' }}>⚠️</div>
                         <h2 style={{ fontSize: '1.1rem', fontWeight: 600, color: '#111827', marginBottom: '8px', fontFamily: 'Inter, sans-serif' }}>Remove Member Access</h2>

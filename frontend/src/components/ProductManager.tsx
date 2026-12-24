@@ -9,6 +9,7 @@ interface ProductManagerProps {
   onBack: () => void;
   showToast: (msg: string) => void;
   onProductsChange: (updated: Product[]) => void;
+  isSuperuser?: boolean;
 }
 
 type Side = 'front' | 'back' | 'left' | 'right' | 'top';
@@ -93,7 +94,7 @@ const ALL_KEY = '__all__';
 /* ─────────────────────────────────────────────────────────────
    Component
 ───────────────────────────────────────────────────────────── */
-export default function ProductManager({ products, onBack, showToast, onProductsChange }: ProductManagerProps) {
+export default function ProductManager({ products, onBack, showToast, onProductsChange, isSuperuser }: ProductManagerProps) {
   const [form, setForm] = useState<FormState>(emptyForm());
   const [clients, setClients] = useState<{ id: number; name: string; slug: string }[]>([]);
   const [editingId, setEditingId] = useState<number | null>(null);
@@ -102,6 +103,7 @@ export default function ProductManager({ products, onBack, showToast, onProducts
   const [showForm, setShowForm] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState<number | null>(null);
   const [loadedColorImages, setLoadedColorImages] = useState<Record<string, boolean>>({});
+  const [failedColorImages, setFailedColorImages] = useState<Record<string, boolean>>({});
   const [showExtraSides, setShowExtraSides] = useState(false);
 
   // Determine if extra sides are already actively being used in this form
@@ -116,8 +118,20 @@ export default function ProductManager({ products, onBack, showToast, onProducts
   const visibleSides: Side[] = (showExtraSides || isExtraSidesUsed) ? SIDES : ['front'];
 
   // Tripo 3D generation state - supports concurrent generations
-  const [activeGenerations, setActiveGenerations] = useState<Map<number, { progress: number; status: string }>>(new Map());
+  const [activeGenerations, setActiveGenerations] = useState<Map<number, { progress: number; status: string; targetVariantId?: number }>>(new Map());
+  const [generatingAllColorModels, setGeneratingAllColorModels] = useState<number | null>(null);
+  const [confirmGenerateAllColorsFor, setConfirmGenerateAllColorsFor] = useState<number | null>(null);
+  const [regenerateColorModel, setRegenerateColorModel] = useState<{ productId: number; color: ProductColorVariant } | null>(null);
+  const productsRef = useRef(products);
+  const activeColorTaskKeys = useRef(new Set<string>());
+  const activeColorProductIds = useRef(new Set<number>());
+  const [activeVideoGenerations, setActiveVideoGenerations] = useState<Set<number>>(new Set());
+  const activeVideoGenerationIds = useRef(new Set<number>());
+  const [activeColorVideoGenerations, setActiveColorVideoGenerations] = useState<Set<string>>(new Set());
+  const activeColorVideoGenerationIds = useRef(new Set<string>());
   const [regenerateConfirmProduct, setRegenerateConfirmProduct] = useState<Product | null>(null);
+  const [historyProduct, setHistoryProduct] = useState<Product | null>(null);
+  const [settingActiveHistory, setSettingActiveHistory] = useState<number | null>(null);
 
   // Texture quality selection for each product (default: standard)
   const [textureQualitySelection, setTextureQualitySelection] = useState<Map<number, 'standard' | 'detailed' | 'extreme'>>(new Map());
@@ -131,11 +145,18 @@ export default function ProductManager({ products, onBack, showToast, onProducts
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(50);
 
+  useEffect(() => {
+    productsRef.current = products;
+  }, [products]);
+
   // Submissions Modal State
   type Submission = {
     id: number;
     product_name: string;
     client: string | null;
+    customer_id: number | null;
+    customer_email: string | null;
+    customer_name: string | null;
     color_name: string | null;
     color_hex: string | null;
     imprint_method: string | null;
@@ -143,10 +164,15 @@ export default function ProductManager({ products, onBack, showToast, onProducts
     created_at: string;
     has_pdf: boolean;
     has_preview: boolean;
+    preview_url: string | null;
   };
   const [submissionsProduct, setSubmissionsProduct] = useState<Product | null>(null);
   const [submissions, setSubmissions] = useState<Submission[]>([]);
   const [submissionsLoading, setSubmissionsLoading] = useState(false);
+  const [submissionCustomerFilter, setSubmissionCustomerFilter] = useState('all');
+  const [submissionSearch, setSubmissionSearch] = useState('');
+  const [downloadingSubmissionId, setDownloadingSubmissionId] = useState<number | null>(null);
+  const [downloadingAllSubmissionPdfs, setDownloadingAllSubmissionPdfs] = useState(false);
 
   const fileInputRefs = useRef<Partial<Record<Side, HTMLInputElement | null>>>({});
   const model3dRef = useRef<HTMLInputElement | null>(null);
@@ -171,8 +197,8 @@ export default function ProductManager({ products, onBack, showToast, onProducts
 
   useEffect(() => {
     apiFetch('/api/clients/')
-      .then((res) => res.json())
-      .then((data) => setClients(data || []))
+      .then((res) => res.ok ? res.json() : [])
+      .then((data) => setClients(Array.isArray(data) ? data : []))
       .catch((err) => {
         console.error('Failed to load clients:', err);
       });
@@ -196,6 +222,17 @@ export default function ProductManager({ products, onBack, showToast, onProducts
           }
         }
       }
+
+      for (const product of products) {
+        if (product.tripo_status === 'pending' || activeGenerations.has(product.id)) continue;
+        const pendingColor = product.color_variants?.find(
+          color => color.id && color.tripo_job_id && color.tripo_status === 'pending'
+        );
+        if (!pendingColor?.id) continue;
+        const taskKey = `${product.id}:${pendingColor.id}`;
+        if (activeColorTaskKeys.current.has(taskKey)) continue;
+        handleRecoverColorTripoTask(product, pendingColor);
+      }
     };
 
     // Small delay to ensure component is fully mounted
@@ -206,6 +243,8 @@ export default function ProductManager({ products, onBack, showToast, onProducts
   const openSubmissions = async (p: Product) => {
     setSubmissionsProduct(p);
     setSubmissions([]);
+    setSubmissionCustomerFilter('all');
+    setSubmissionSearch('');
     setSubmissionsLoading(true);
     try {
       const res = await apiFetch(`/api/products/${p.id}/submissions/`);
@@ -215,6 +254,105 @@ export default function ProductManager({ products, onBack, showToast, onProducts
       showToast('Failed to load submissions.');
     } finally {
       setSubmissionsLoading(false);
+    }
+  };
+
+  const customerSubmissionOptions = useMemo(() => {
+    const options = new Map<string, { key: string; label: string }>();
+    options.set('guest', { key: 'guest', label: 'Guest submissions' });
+    submissions.forEach(submission => {
+      if (!submission.customer_id) return;
+      const key = `customer-${submission.customer_id}`;
+      const label = submission.customer_name?.trim()
+        || submission.customer_email?.trim()
+        || `Customer CUS-${String(submission.customer_id).padStart(4, '0')}`;
+      options.set(key, { key, label });
+    });
+    return Array.from(options.values());
+  }, [submissions]);
+
+  const filteredSubmissions = useMemo(() => {
+    const query = submissionSearch.trim().toLowerCase();
+    return submissions.filter(submission => {
+      const customerKey = submission.customer_id
+        ? `customer-${submission.customer_id}`
+        : 'guest';
+      if (submissionCustomerFilter !== 'all' && customerKey !== submissionCustomerFilter) return false;
+      if (!query) return true;
+      return [
+        submission.customer_name,
+        submission.customer_email,
+        submission.customer_id ? `cus-${submission.customer_id}` : 'guest',
+        submission.color_name,
+        submission.imprint_method,
+        submission.id ? `#${submission.id}` : '',
+      ].some(value => String(value || '').toLowerCase().includes(query));
+    });
+  }, [submissionCustomerFilter, submissionSearch, submissions]);
+
+  const downloadSubmissionPdf = async (submission: Submission) => {
+    if (downloadingSubmissionId !== null || downloadingAllSubmissionPdfs) return;
+    setDownloadingSubmissionId(submission.id);
+    try {
+      const response = await apiFetch(`/api/design-submissions/${submission.id}/pdf/`);
+      if (!response.ok) {
+        let errorMessage = 'Could not download the PDF proof.';
+        try {
+          const error = await response.json();
+          if (typeof error.error === 'string') errorMessage = error.error;
+        } catch {
+          // Keep the user-facing download error if the response isn't JSON.
+        }
+        throw new Error(errorMessage);
+      }
+
+      const pdfBlob = await response.blob();
+      const objectUrl = URL.createObjectURL(pdfBlob);
+      const link = document.createElement('a');
+      link.href = objectUrl;
+      link.download = `customer-proof-${submission.id}.pdf`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+    } catch (error) {
+      console.error('Could not download submission PDF:', error);
+      showToast(error instanceof Error ? error.message : 'Could not download the PDF proof.');
+    } finally {
+      setDownloadingSubmissionId(null);
+    }
+  };
+
+  const downloadAllSubmissionPdfs = async () => {
+    if (!submissionsProduct || downloadingSubmissionId !== null || downloadingAllSubmissionPdfs) return;
+    setDownloadingAllSubmissionPdfs(true);
+    try {
+      const response = await apiFetch(`/api/products/${submissionsProduct.id}/submissions/pdfs/`);
+      if (!response.ok) {
+        let errorMessage = 'Could not download the product PDFs.';
+        try {
+          const error = await response.json();
+          if (typeof error.error === 'string') errorMessage = error.error;
+        } catch {
+          // Keep the user-facing download error if the response isn't JSON.
+        }
+        throw new Error(errorMessage);
+      }
+
+      const archiveBlob = await response.blob();
+      const objectUrl = URL.createObjectURL(archiveBlob);
+      const link = document.createElement('a');
+      link.href = objectUrl;
+      link.download = `${submissionsProduct.name.trim().replace(/[^a-z0-9_-]+/gi, '_') || 'product'}-pdfs.zip`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+    } catch (error) {
+      console.error('Could not download product PDFs:', error);
+      showToast(error instanceof Error ? error.message : 'Could not download the product PDFs.');
+    } finally {
+      setDownloadingAllSubmissionPdfs(false);
     }
   };
 
@@ -232,11 +370,11 @@ export default function ProductManager({ products, onBack, showToast, onProducts
       tripo_model_url: p.tripo_model_url ?? '',
       tripo_status: p.tripo_status ?? '',
       imageUrls: {
-        front: p.image_url && !p.image_url.startsWith('/media/') ? p.image_url : '',
-        back: p.back_image_url && !p.back_image_url.startsWith('/media/') ? p.back_image_url : '',
-        left: p.left_image_url && !p.left_image_url.startsWith('/media/') ? p.left_image_url : '',
-        right: p.right_image_url && !p.right_image_url.startsWith('/media/') ? p.right_image_url : '',
-        top: p.top_image_url && !p.top_image_url.startsWith('/media/') ? p.top_image_url : '',
+        front: p.image_url || '',
+        back: p.back_image_url || '',
+        left: p.left_image_url || '',
+        right: p.right_image_url || '',
+        top: p.top_image_url || '',
       },
       images: {},
       imagePreviews: {
@@ -318,6 +456,7 @@ export default function ProductManager({ products, onBack, showToast, onProducts
     const previewUrl = URL.createObjectURL(file);
     const imageKey = `${index}-${side}`;
     setLoadedColorImages(prev => ({ ...prev, [imageKey]: false }));
+    setFailedColorImages(prev => ({ ...prev, [imageKey]: false }));
     setForm(prev => ({
       ...prev,
       colorVariantFiles: {
@@ -332,7 +471,15 @@ export default function ProductManager({ products, onBack, showToast, onProducts
   };
 
   const markColorImageLoaded = (index: number, side: Side) => {
-    setLoadedColorImages(prev => ({ ...prev, [`${index}-${side}`]: true }));
+    const imageKey = `${index}-${side}`;
+    setLoadedColorImages(prev => ({ ...prev, [imageKey]: true }));
+    setFailedColorImages(prev => ({ ...prev, [imageKey]: false }));
+  };
+
+  const markColorImageFailed = (index: number, side: Side) => {
+    const imageKey = `${index}-${side}`;
+    setLoadedColorImages(prev => ({ ...prev, [imageKey]: false }));
+    setFailedColorImages(prev => ({ ...prev, [imageKey]: true }));
   };
 
   const addColorVariant = () => {
@@ -675,6 +822,168 @@ export default function ProductManager({ products, onBack, showToast, onProducts
     }
   };
 
+  const updateGeneratedColorVariant = (
+    productId: number,
+    colorVariantId: number,
+    patch: Partial<ProductColorVariant>
+  ) => {
+    const updatedProducts = productsRef.current.map(product => product.id === productId ? {
+      ...product,
+      color_variants: (product.color_variants || []).map(color =>
+        color.id === colorVariantId ? { ...color, ...patch } : color
+      ),
+    } : product);
+    productsRef.current = updatedProducts;
+    onProductsChange(updatedProducts);
+    setForm(prev => ({
+      ...prev,
+      colorVariants: prev.colorVariants.map(color =>
+        color.id === colorVariantId ? { ...color, ...patch } : color
+      ),
+    }));
+  };
+
+  const requestGenerateColor3D = (color: ProductColorVariant) => {
+    if (editingId === null || !color.id || !color.image_url) {
+      showToast('Save this color variant with a front image before generating its 3D model.');
+      return;
+    }
+    const colorIndex = form.colorVariants.findIndex(item => item.id === color.id);
+    if (colorIndex >= 0 && Object.keys(form.colorVariantFiles[colorIndex] || {}).length > 0) {
+      showToast('Save the uploaded color images before generating its 3D model.');
+      return;
+    }
+    if (activeGenerations.has(editingId)) {
+      showToast('A 3D generation is already running for this product.');
+      return;
+    }
+    if (color.model_3d_url || color.tripo_model_url) {
+      setRegenerateColorModel({ productId: editingId, color });
+      return;
+    }
+    const product = productsRef.current.find(item => item.id === editingId);
+    if (product) void handleGenerateColor3D(product, color);
+  };
+
+  const handleGenerateColor3D = async (
+    product: Product,
+    color: ProductColorVariant,
+    silent = false
+  ): Promise<boolean> => {
+    if (!color.id) return false;
+    const taskKey = `${product.id}:${color.id}`;
+    if (
+      activeColorTaskKeys.current.has(taskKey)
+      || activeColorProductIds.current.has(product.id)
+      || activeGenerations.has(product.id)
+    ) return false;
+
+    activeColorTaskKeys.current.add(taskKey);
+    activeColorProductIds.current.add(product.id);
+    setActiveGenerations(prev => new Map(prev).set(product.id, {
+      progress: 0,
+      status: `Starting ${color.name}...`,
+      targetVariantId: color.id,
+    }));
+
+    try {
+      const response = await generateProduct3D(
+        product.id,
+        getTextureQuality(product.id),
+        color.id
+      );
+      updateGeneratedColorVariant(product.id, color.id, {
+        tripo_job_id: response.task_id,
+        tripo_status: 'pending',
+      });
+
+      await pollTripoTask(
+        response.task_id,
+        (progress, status) => {
+          setActiveGenerations(prev => {
+            const next = new Map(prev);
+            const current = next.get(product.id);
+            if (current?.targetVariantId === color.id) {
+              next.set(product.id, { progress, status, targetVariantId: color.id });
+            }
+            return next;
+          });
+        },
+        2000,
+        600000
+      );
+
+      setActiveGenerations(prev => {
+        const next = new Map(prev);
+        next.set(product.id, { progress: 100, status: 'Downloading model...', targetVariantId: color.id });
+        return next;
+      });
+      const completed = await completeTripoGeneration(response.task_id, product.id, color.id);
+      updateGeneratedColorVariant(product.id, color.id, {
+        model_3d_url: completed.model_url,
+        tripo_model_url: completed.model_url,
+        tripo_status: 'success',
+      });
+      if (!silent) showToast(`3D model generated for ${product.name} (${color.name}).`);
+      return true;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Unknown error';
+      updateGeneratedColorVariant(product.id, color.id, { tripo_status: 'failed' });
+      if (!silent) showToast(`3D generation failed for ${color.name}: ${message}`);
+      return false;
+    } finally {
+      activeColorTaskKeys.current.delete(taskKey);
+      activeColorProductIds.current.delete(product.id);
+      setActiveGenerations(prev => {
+        const next = new Map(prev);
+        if (next.get(product.id)?.targetVariantId === color.id) next.delete(product.id);
+        return next;
+      });
+    }
+  };
+
+  const getMissingColorModels = () => form.colorVariants.filter((color, index) =>
+    color.id
+    && color.image_url
+    && Object.keys(form.colorVariantFiles[index] || {}).length === 0
+    && !color.model_3d_url
+    && !color.tripo_model_url
+    && color.tripo_status !== 'pending'
+  );
+
+  const requestGenerateAllColor3D = () => {
+    if (editingId === null) return;
+    const candidates = getMissingColorModels();
+    if (candidates.length === 0) {
+      showToast('Save each color with a front image first. All eligible color models are already generated or in progress.');
+      return;
+    }
+    setConfirmGenerateAllColorsFor(editingId);
+  };
+
+  const handleGenerateAllColor3D = async () => {
+    if (editingId === null) return;
+    if (activeGenerations.has(editingId)) {
+      showToast('A 3D generation is already running for this product.');
+      return;
+    }
+    const candidates = getMissingColorModels();
+    if (candidates.length === 0) {
+      showToast('Save each color with a front image first. All eligible color models are already generated or in progress.');
+      return;
+    }
+
+    setGeneratingAllColorModels(editingId);
+    let generated = 0;
+    for (const color of candidates) {
+      const product = productsRef.current.find(item => item.id === editingId);
+      if (!product) break;
+      if (await handleGenerateColor3D(product, color, true)) generated += 1;
+    }
+    setGeneratingAllColorModels(null);
+    showToast(`Generated ${generated} of ${candidates.length} color variant models.`);
+  };
+
   /* ── Recover interrupted Tripo tasks ────────────────────────── */
   const handleRecoverTripoTask = async (product: Product) => {
     if (!product.tripo_job_id) {
@@ -780,6 +1089,224 @@ export default function ProductManager({ products, onBack, showToast, onProducts
     }
   };
 
+  const handleRecoverColorTripoTask = async (product: Product, color: ProductColorVariant) => {
+    if (!color.id || !color.tripo_job_id) return;
+    const taskKey = `${product.id}:${color.id}`;
+    if (
+      activeColorTaskKeys.current.has(taskKey)
+      || activeColorProductIds.current.has(product.id)
+      || activeGenerations.has(product.id)
+    ) return;
+
+    activeColorTaskKeys.current.add(taskKey);
+    activeColorProductIds.current.add(product.id);
+    setActiveGenerations(prev => new Map(prev).set(product.id, {
+      progress: 0,
+      status: `Recovering ${color.name}...`,
+      targetVariantId: color.id,
+    }));
+    try {
+      const status = await getTripoTaskStatus(color.tripo_job_id);
+      if (status.status === 'failed' || status.status === 'cancelled' || status.status === 'banned') {
+        updateGeneratedColorVariant(product.id, color.id, { tripo_status: 'failed' });
+        showToast(`${color.name} 3D generation ${status.status}. You can retry it.`);
+        return;
+      }
+      if (status.status !== 'success') {
+        await pollTripoTask(
+          color.tripo_job_id,
+          (progress, taskStatus) => {
+            setActiveGenerations(prev => {
+              const next = new Map(prev);
+              if (next.get(product.id)?.targetVariantId === color.id) {
+                next.set(product.id, { progress, status: taskStatus, targetVariantId: color.id });
+              }
+              return next;
+            });
+          },
+          2000,
+          600000
+        );
+      }
+
+      setActiveGenerations(prev => {
+        const next = new Map(prev);
+        next.set(product.id, { progress: 100, status: 'Downloading model...', targetVariantId: color.id! });
+        return next;
+      });
+      const completed = await completeTripoGeneration(color.tripo_job_id, product.id, color.id);
+      updateGeneratedColorVariant(product.id, color.id, {
+        model_3d_url: completed.model_url,
+        tripo_model_url: completed.model_url,
+        tripo_status: 'success',
+      });
+      showToast(`Recovered 3D model for ${product.name} (${color.name}).`);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Unknown error';
+      showToast(`Could not recover ${color.name} 3D generation: ${message}`);
+    } finally {
+      activeColorTaskKeys.current.delete(taskKey);
+      activeColorProductIds.current.delete(product.id);
+      setActiveGenerations(prev => {
+        const next = new Map(prev);
+        if (next.get(product.id)?.targetVariantId === color.id) next.delete(product.id);
+        return next;
+      });
+    }
+  };
+
+  const updateProductVideo = useCallback((productId: number, data: { status: Product['gemini_video_status']; video_url?: string | null; error?: string | null }) => {
+    const updatedProducts = productsRef.current.map(product => product.id === productId ? {
+      ...product,
+      gemini_video_status: data.status,
+      gemini_video_url: data.video_url === undefined ? product.gemini_video_url : data.video_url,
+      gemini_video_error: data.error ?? null,
+    } : product);
+    productsRef.current = updatedProducts;
+    onProductsChange(updatedProducts);
+  }, [onProductsChange]);
+
+  const updateProductColorVideo = useCallback((
+    productId: number,
+    colorId: number,
+    data: Pick<ProductColorVariant, 'gemini_video_status'> & {
+      gemini_video_url?: string | null;
+      gemini_video_error?: string | null;
+    }
+  ) => {
+    const updatedProducts = productsRef.current.map(product => product.id === productId ? {
+      ...product,
+      color_variants: (product.color_variants || []).map(color => color.id === colorId ? {
+        ...color,
+        gemini_video_status: data.gemini_video_status,
+        gemini_video_url: data.gemini_video_url === undefined ? color.gemini_video_url : data.gemini_video_url,
+        gemini_video_error: data.gemini_video_error ?? null,
+      } : color),
+    } : product);
+    productsRef.current = updatedProducts;
+    onProductsChange(updatedProducts);
+    setForm(prev => ({
+      ...prev,
+      colorVariants: prev.colorVariants.map(color => color.id === colorId ? {
+        ...color,
+        gemini_video_status: data.gemini_video_status,
+        gemini_video_url: data.gemini_video_url === undefined ? color.gemini_video_url : data.gemini_video_url,
+        gemini_video_error: data.gemini_video_error ?? null,
+      } : color),
+    }));
+  }, [onProductsChange]);
+
+  const pollProductVideo = useCallback(async (productId: number, alreadyActive = false) => {
+    if (!alreadyActive) {
+      if (activeVideoGenerationIds.current.has(productId)) return;
+      activeVideoGenerationIds.current.add(productId);
+      setActiveVideoGenerations(prev => new Set(prev).add(productId));
+    }
+
+    try {
+      for (let attempt = 0; attempt < 180; attempt += 1) {
+        await new Promise(resolve => setTimeout(resolve, 5000));
+        const response = await apiFetch(`/api/products/${productId}/video-status/`);
+        const data = await response.json();
+        if (!response.ok) {
+          throw new Error(data.error || 'Could not check AI video status.');
+        }
+
+        if (data.status === 'completed') {
+          updateProductVideo(productId, data);
+          showToast('AI product video is ready.');
+          return;
+        }
+        if (data.status === 'failed') {
+          updateProductVideo(productId, data);
+          throw new Error(data.error || 'Gemini video generation failed.');
+        }
+      }
+      showToast('Video is still generating. Reopen Product Manager to resume checking its status.');
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Could not check AI video status.';
+      showToast(message);
+    } finally {
+      if (!alreadyActive) {
+        activeVideoGenerationIds.current.delete(productId);
+        setActiveVideoGenerations(prev => {
+          const next = new Set(prev);
+          next.delete(productId);
+          return next;
+        });
+      }
+    }
+  }, [showToast, updateProductVideo]);
+
+  const pollColorVideo = useCallback(async (productId: number, colorId: number, colorName: string, alreadyActive = false) => {
+    const key = `${productId}:${colorId}`;
+    if (!alreadyActive) {
+      if (activeColorVideoGenerationIds.current.has(key)) return;
+      activeColorVideoGenerationIds.current.add(key);
+      setActiveColorVideoGenerations(prev => new Set(prev).add(key));
+    }
+
+    try {
+      for (let attempt = 0; attempt < 180; attempt += 1) {
+        await new Promise(resolve => setTimeout(resolve, 5000));
+        const response = await apiFetch(
+          `/api/products/${productId}/video-status/?color_variant_id=${colorId}`
+        );
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || 'Could not check color video status.');
+        if (data.status === 'completed') {
+          updateProductColorVideo(productId, colorId, {
+            gemini_video_status: 'completed',
+            gemini_video_url: data.video_url,
+            gemini_video_error: null,
+          });
+          showToast(`AI video for ${colorName} is ready.`);
+          return;
+        }
+        if (data.status === 'failed') {
+          updateProductColorVideo(productId, colorId, {
+            gemini_video_status: 'failed',
+            gemini_video_error: data.error || 'Gemini video generation failed.',
+          });
+          showToast(data.error || `AI video generation failed for ${colorName}.`);
+          return;
+        }
+      }
+      showToast(`The ${colorName} video is still generating. Reopen Product Manager to resume checking.`);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Could not check color video status.';
+      showToast(message);
+    } finally {
+      if (!alreadyActive) {
+        activeColorVideoGenerationIds.current.delete(key);
+        setActiveColorVideoGenerations(prev => {
+          const next = new Set(prev);
+          next.delete(key);
+          return next;
+        });
+      }
+    }
+  }, [showToast, updateProductColorVideo]);
+
+  useEffect(() => {
+    products
+      .filter(product =>
+        product.gemini_video_status === 'generating'
+        || (
+          product.gemini_video_status === 'failed'
+          && product.gemini_video_error === 'Gemini did not complete the video generation.'
+        )
+      )
+      .forEach(product => { void pollProductVideo(product.id); });
+    products.forEach(product => {
+      product.color_variants?.forEach(color => {
+        if (color.id && color.name && color.gemini_video_status === 'generating') {
+          void pollColorVideo(product.id, color.id, color.name);
+        }
+      });
+    });
+  }, [products, pollColorVideo, pollProductVideo]);
+
   const sideCompleteness = (p: Product) =>
     [p.image_url, p.back_image_url, p.left_image_url, p.right_image_url, p.top_image_url].filter(Boolean).length;
 
@@ -796,7 +1323,6 @@ export default function ProductManager({ products, onBack, showToast, onProducts
       counts.set(key, (counts.get(key) || 0) + 1);
     }
     const known = clients
-      .filter(c => counts.has(c.slug))
       .map(c => ({ key: c.slug, name: c.name, slug: c.slug, count: counts.get(c.slug) || 0 }));
     // Clients referenced by products but not (yet) in the /api/clients/ list
     const unknownSlugs = Array.from(counts.keys()).filter(k => k !== GLOBAL_KEY && !clientsBySlug.has(k));
@@ -880,6 +1406,9 @@ export default function ProductManager({ products, onBack, showToast, onProducts
     }
   };
 
+  const getTextureQualityCredits = (quality: 'standard' | 'detailed' | 'extreme') =>
+    Number.parseInt(getTextureQualityInfo(quality).cost, 10);
+
   const handleExportCSV = async () => {
     try {
       showToast('Preparing CSV export...');
@@ -938,40 +1467,42 @@ export default function ProductManager({ products, onBack, showToast, onProducts
 
       {/* ── Shell: client sidebar + main content ───────────────────────────── */}
       <div className="pm-shell">
-        <aside className="pm-sidebar">
-          <div className="pm-sidebar-search">
-            <SearchIcon />
-            <input
-              placeholder="Find a client…"
-              value={clientNavSearch}
-              onChange={e => setClientNavSearch(e.target.value)}
-            />
-          </div>
-          <nav className="pm-client-nav">
-            <button
-              className={`pm-client-item ${selectedClientKey === ALL_KEY ? 'active' : ''}`}
-              onClick={() => selectClient(ALL_KEY)}
-            >
-              <span className="pm-client-name">All products</span>
-              <span className="pm-client-count">{products.length.toLocaleString()}</span>
-            </button>
-            <div className="pm-client-nav-divider" />
-            {filteredClientNav.length === 0 && (
-              <p className="pm-client-nav-empty">No clients match "{clientNavSearch}".</p>
-            )}
-            {filteredClientNav.map(c => (
+        {clients.length > 0 && (
+          <aside className="pm-sidebar">
+            <div className="pm-sidebar-search">
+              <SearchIcon />
+              <input
+                placeholder="Find a client…"
+                value={clientNavSearch}
+                onChange={e => setClientNavSearch(e.target.value)}
+              />
+            </div>
+            <nav className="pm-client-nav">
               <button
-                key={c.key}
-                className={`pm-client-item ${selectedClientKey === c.key ? 'active' : ''} ${c.key === GLOBAL_KEY ? 'muted' : ''}`}
-                onClick={() => selectClient(c.key)}
-                title={c.name}
+                className={`pm-client-item ${selectedClientKey === ALL_KEY ? 'active' : ''}`}
+                onClick={() => selectClient(ALL_KEY)}
               >
-                <span className="pm-client-name">{c.name}</span>
-                <span className="pm-client-count">{c.count.toLocaleString()}</span>
+                <span className="pm-client-name">All products</span>
+                <span className="pm-client-count">{products.length.toLocaleString()}</span>
               </button>
-            ))}
-          </nav>
-        </aside>
+              <div className="pm-client-nav-divider" />
+              {filteredClientNav.length === 0 && (
+                <p className="pm-client-nav-empty">No clients match "{clientNavSearch}".</p>
+              )}
+              {filteredClientNav.map(c => (
+                <button
+                  key={c.key}
+                  className={`pm-client-item ${selectedClientKey === c.key ? 'active' : ''} ${c.key === GLOBAL_KEY ? 'muted' : ''}`}
+                  onClick={() => selectClient(c.key)}
+                  title={c.name}
+                >
+                  <span className="pm-client-name">{c.name}</span>
+                  <span className="pm-client-count">{c.count.toLocaleString()}</span>
+                </button>
+              ))}
+            </nav>
+          </aside>
+        )}
 
         <main className="pm-main">
           {/* Scope header */}
@@ -1059,6 +1590,9 @@ export default function ProductManager({ products, onBack, showToast, onProducts
                           <div className="pm-row-tags">
                             {p.model_3d_url && <span className="pm-tag pm-tag-accent">3D</span>}
                             {p.tripo_status && <span className="pm-tag pm-tag-muted">{p.tripo_status}</span>}
+                            {p.gemini_video_url && <span className="pm-tag pm-tag-accent">AI video</span>}
+                            {p.gemini_video_status === 'generating' && <span className="pm-tag pm-tag-muted">Video generating</span>}
+                            {p.gemini_video_status === 'failed' && <span className="pm-tag pm-tag-muted">Video failed</span>}
                             {activeGenerations.has(p.id) && (
                               <span className="pm-tag pm-tag-accent">Generating...</span>
                             )}
@@ -1181,6 +1715,9 @@ export default function ProductManager({ products, onBack, showToast, onProducts
                       <div className="pm-card-tags">
                         <span className="pm-tag">{completeness}/5 sides</span>
                         {p.model_3d_url && <span className="pm-tag pm-tag-accent">3D model</span>}
+                        {p.gemini_video_url && <span className="pm-tag pm-tag-accent">AI video</span>}
+                        {p.gemini_video_status === 'generating' && <span className="pm-tag pm-tag-muted">Video generating</span>}
+                        {p.gemini_video_status === 'failed' && <span className="pm-tag pm-tag-muted">Video failed</span>}
                         {p.tripo_status && <span className="pm-tag pm-tag-muted">{p.tripo_status}</span>}
                         {activeGenerations.has(p.id) && (
                           <span className="pm-tag pm-tag-accent">Generating...</span>
@@ -1235,6 +1772,14 @@ export default function ProductManager({ products, onBack, showToast, onProducts
                     </div>
 
                     <div className="pm-card-actions">
+                      <button
+                        className="pm-icon-btn sm"
+                        title="View 3D History"
+                        disabled={!p.model_history || p.model_history.length <= 1}
+                        onClick={() => setHistoryProduct(p)}
+                      >
+                        <HistoryIcon />
+                      </button>
                       <button
                         className="pm-icon-btn sm"
                         title="Generate 3D model"
@@ -1298,7 +1843,7 @@ export default function ProductManager({ products, onBack, showToast, onProducts
 
       {/* ── Regenerate Confirmation Modal ─────────── */}
       {regenerateConfirmProduct !== null && (
-        <div className="pm-overlay" onClick={() => setRegenerateConfirmProduct(null)}>
+        <div className="pm-overlay">
           <div className="pm-dialog" onClick={e => e.stopPropagation()} style={{ maxWidth: 440 }}>
             <div className="pm-dialog-icon" style={{ background: 'var(--pm-warn-soft)', color: 'var(--pm-warn)' }}>
               <CubeIcon />
@@ -1330,9 +1875,137 @@ export default function ProductManager({ products, onBack, showToast, onProducts
         </div>
       )}
 
+      {confirmGenerateAllColorsFor !== null && (
+        <div className="pm-overlay">
+          <div className="pm-dialog" onClick={e => e.stopPropagation()} style={{ maxWidth: 460 }}>
+            <div className="pm-dialog-icon"><CubeIcon /></div>
+            <h2>Generate separate 3D models?</h2>
+            <p style={{ marginBottom: 8 }}>
+              This will generate a separate model for each of the {getMissingColorModels().length} eligible color variants of{' '}
+              <strong>{productsRef.current.find(item => item.id === confirmGenerateAllColorsFor)?.name || 'this product'}</strong>.
+            </p>
+            <p style={{ color: 'var(--pm-text-muted)', fontSize: '0.875rem', marginBottom: 12 }}>
+              Jobs run sequentially. Existing color-specific models are not replaced.
+            </p>
+            <div style={{ background: 'var(--pm-warn-soft)', border: '1px solid #FEC84B', borderRadius: 8, padding: '10px 14px', marginBottom: 20, fontSize: '0.85rem', color: 'var(--pm-warn)', fontWeight: 600 }}>
+              Estimated Tripo cost: {getTextureQualityCredits(getTextureQuality(confirmGenerateAllColorsFor))} credits × {getMissingColorModels().length} colors = {getTextureQualityCredits(getTextureQuality(confirmGenerateAllColorsFor)) * getMissingColorModels().length} credits.
+            </div>
+            <div className="pm-dialog-actions">
+              <button className="pm-btn pm-btn-ghost" onClick={() => setConfirmGenerateAllColorsFor(null)}>Cancel</button>
+              <button
+                className="pm-btn pm-btn-danger"
+                onClick={() => {
+                  const productId = confirmGenerateAllColorsFor;
+                  setConfirmGenerateAllColorsFor(null);
+                  if (editingId === productId) void handleGenerateAllColor3D();
+                }}
+              >
+                Generate all missing models
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {regenerateColorModel !== null && (
+        <div className="pm-overlay">
+          <div className="pm-dialog" onClick={e => e.stopPropagation()} style={{ maxWidth: 440 }}>
+            <div className="pm-dialog-icon" style={{ background: 'var(--pm-warn-soft)', color: 'var(--pm-warn)' }}>
+              <CubeIcon />
+            </div>
+            <h2>Regenerate {regenerateColorModel.color.name} model?</h2>
+            <p style={{ marginBottom: 8 }}>
+              This replaces the existing color-specific model for <strong>{regenerateColorModel.color.name}</strong>.
+            </p>
+            <p style={{ color: 'var(--pm-text-muted)', fontSize: '0.875rem', marginBottom: 4 }}>
+              Generation uses the selected Tripo texture quality and consumes credits.
+            </p>
+            <div style={{ background: 'var(--pm-warn-soft)', border: '1px solid #FEC84B', borderRadius: 8, padding: '10px 14px', marginBottom: 20, fontSize: '0.85rem', color: 'var(--pm-warn)', fontWeight: 600 }}>
+              Cost: {getTextureQualityInfo(getTextureQuality(regenerateColorModel.productId)).cost} — {getTextureQualityInfo(getTextureQuality(regenerateColorModel.productId)).label} quality
+            </div>
+            <div className="pm-dialog-actions">
+              <button className="pm-btn pm-btn-ghost" onClick={() => setRegenerateColorModel(null)}>Cancel</button>
+              <button
+                className="pm-btn pm-btn-danger"
+                onClick={() => {
+                  const target = regenerateColorModel;
+                  const product = productsRef.current.find(item => item.id === target.productId);
+                  setRegenerateColorModel(null);
+                  if (product) void handleGenerateColor3D(product, target.color);
+                }}
+              >
+                Regenerate color model
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ── Model History Modal ─────────── */}
+      {historyProduct !== null && (
+        <div className="pm-overlay">
+          <div className="pm-dialog" onClick={e => e.stopPropagation()} style={{ maxWidth: 500 }}>
+            <div className="pm-dialog-icon">
+              <HistoryIcon />
+            </div>
+            <h2>3D Model History</h2>
+            <p style={{ marginBottom: 12 }}>
+              Select a previously generated 3D model for <strong>{historyProduct.name}</strong> to set it as the active item.
+            </p>
+            <div className="pm-history-list" style={{ maxHeight: 300, overflowY: 'auto', marginBottom: 20 }}>
+              {(historyProduct.model_history || []).map((hist, idx) => {
+                const isActive = (historyProduct.model_3d_url || historyProduct.tripo_model_url) === hist.url;
+                return (
+                  <div key={hist.id} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '12px', border: '1px solid var(--pm-border)', borderRadius: 6, marginBottom: 8, background: isActive ? 'var(--pm-primary-light)' : 'transparent' }}>
+                    <div>
+                      <div style={{ fontWeight: 600 }}>Generation #{historyProduct.model_history!.length - idx}</div>
+                      <div style={{ fontSize: '0.8rem', color: 'var(--pm-text-muted)' }}>
+                        {new Date(hist.created_at).toLocaleString()}
+                      </div>
+                    </div>
+                    <div>
+                      {isActive ? (
+                        <span style={{ fontSize: '0.8rem', fontWeight: 600, color: 'var(--pm-primary)', display: 'flex', alignItems: 'center', gap: 4 }}>✓ Active</span>
+                      ) : (
+                        <button
+                          className="pm-btn pm-btn-sm"
+                          disabled={settingActiveHistory === hist.id}
+                          onClick={async () => {
+                            setSettingActiveHistory(hist.id);
+                            try {
+                              const res = await apiFetch(`/api/products/${historyProduct.id}/set-active-model/`, {
+                                method: 'POST',
+                                headers: { 'Content-Type': 'application/json' },
+                                body: JSON.stringify({ history_id: hist.id }),
+                              });
+                              if (!res.ok) throw new Error('Failed to set active model');
+                              showToast('Model reverted successfully!');
+                              onProductsChange(products.map(p => p.id === historyProduct.id ? { ...p, model_3d_url: hist.url, tripo_model_url: hist.url } : p));
+                              setHistoryProduct(null);
+                            } catch (e) {
+                              showToast('Error setting active model');
+                            }
+                            setSettingActiveHistory(null);
+                          }}
+                        >
+                          {settingActiveHistory === hist.id ? 'Loading...' : 'Set Active'}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+            <div className="pm-dialog-actions">
+              <button className="pm-btn pm-btn-ghost" onClick={() => setHistoryProduct(null)}>Close</button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* ── Delete Confirmation Modal ─────────────── */}
       {confirmDelete !== null && (
-        <div className="pm-overlay" onClick={() => setConfirmDelete(null)}>
+        <div className="pm-overlay">
           <div className="pm-dialog" onClick={e => e.stopPropagation()}>
             <div className="pm-dialog-icon danger"><TrashIcon /></div>
             <h2>Delete this product?</h2>
@@ -1353,7 +2026,7 @@ export default function ProductManager({ products, onBack, showToast, onProducts
 
       {/* ── Submissions Modal ──────────────────── */}
       {submissionsProduct && (
-        <div className="pm-overlay" onClick={() => setSubmissionsProduct(null)}>
+        <div className="pm-overlay">
           <div className="pm-modal pm-modal-wide" onClick={e => e.stopPropagation()}>
             <div className="pm-modal-header">
               <div>
@@ -1376,47 +2049,99 @@ export default function ProductManager({ products, onBack, showToast, onProducts
                 </div>
               )}
               {!submissionsLoading && submissions.length > 0 && (
-                <div className="pm-table-wrap">
-                  <table className="pm-table">
-                    <thead>
-                      <tr>
-                        <th>#</th>
-                        <th>Submitted</th>
-                        <th>Client</th>
-                        <th>Color</th>
-                        <th>Method</th>
-                        <th>PDF</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {submissions.map((s, idx) => (
-                        <tr key={s.id}>
-                          <td className="pm-table-muted">{idx + 1}</td>
-                          <td className="pm-table-mono">{s.created_at}</td>
-                          <td>{s.client || <span className="pm-table-muted">—</span>}</td>
-                          <td>
-                            <span className="pm-color-cell">
-                              {s.color_name || <span className="pm-table-muted">—</span>}
-                            </span>
-                          </td>
-                          <td>{s.imprint_method || <span className="pm-table-muted">—</span>}</td>
-                          <td>
-                            {s.has_pdf ? (
-                              <a
-                                href={`/api/design-submissions/${s.id}/pdf/`}
-                                target="_blank"
-                                rel="noreferrer"
-                                className="pm-pdf-link"
+                <>
+                  <div className="pm-submission-toolbar">
+                    <div className="pm-submission-summary">
+                      <strong>{submissions.length}</strong>
+                      <span>total submissions</span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => { void downloadAllSubmissionPdfs(); }}
+                      disabled={downloadingSubmissionId !== null || downloadingAllSubmissionPdfs || !submissions.some(submission => submission.has_pdf)}
+                      className="pm-btn pm-btn-primary pm-submission-download-all"
+                    >
+                      {downloadingAllSubmissionPdfs
+                        ? <><Spinner /> Preparing ZIP…</>
+                        : <><DownloadIcon /> Download all PDFs ({submissions.filter(submission => submission.has_pdf).length})</>}
+                    </button>
+                    <div className="pm-submission-filters">
+                      <select
+                        className="pm-select"
+                        value={submissionCustomerFilter}
+                        onChange={event => setSubmissionCustomerFilter(event.target.value)}
+                        aria-label="Filter submissions by customer"
+                      >
+                        <option value="all">All customers</option>
+                        {customerSubmissionOptions.map(option => (
+                          <option key={option.key} value={option.key}>{option.label}</option>
+                        ))}
+                      </select>
+                      <div className="pm-search pm-submission-search">
+                        <SearchIcon />
+                        <input
+                          value={submissionSearch}
+                          onChange={event => setSubmissionSearch(event.target.value)}
+                          placeholder="Search customer, CUS ID, color..."
+                        />
+                      </div>
+                    </div>
+                  </div>
+
+                  {filteredSubmissions.length === 0 ? (
+                    <div className="pm-modal-empty">
+                      <p>No submissions match this customer filter.</p>
+                    </div>
+                  ) : (
+                    <div className="pm-submission-grid">
+                      {filteredSubmissions.map(submission => (
+                        <article className="pm-submission-card" key={submission.id}>
+                          <div className="pm-submission-preview">
+                            {submission.preview_url ? (
+                              <img src={submission.preview_url} alt={`${submission.product_name} design preview`} />
+                            ) : (
+                              <div className="pm-submission-preview-empty"><DocumentIcon /></div>
+                            )}
+                          </div>
+                          <div className="pm-submission-card-body">
+                            <div className="pm-submission-card-heading">
+                              <div>
+                                <strong>
+                                  {submission.customer_name || submission.customer_email || 'Guest customer'}
+                                </strong>
+                                <span>
+                                  {submission.customer_id
+                                    ? `CUS-${String(submission.customer_id).padStart(4, '0')}`
+                                    : 'No customer ID'}
+                                </span>
+                              </div>
+                              <span className="pm-table-muted">#{submission.id}</span>
+                            </div>
+                            <div className="pm-submission-meta">
+                              <span><b>Color</b>{submission.color_name || '—'}</span>
+                              <span><b>Method</b>{submission.imprint_method || '—'}</span>
+                              <span><b>Submitted</b>{submission.created_at}</span>
+                            </div>
+                            {submission.has_pdf ? (
+                              <button
+                                type="button"
+                                onClick={() => { void downloadSubmissionPdf(submission); }}
+                                disabled={downloadingSubmissionId !== null || downloadingAllSubmissionPdfs}
+                                className="pm-btn pm-btn-primary pm-submission-pdf"
                               >
-                                <DownloadIcon /> PDF
-                              </a>
-                            ) : <span className="pm-table-muted">No PDF</span>}
-                          </td>
-                        </tr>
+                                {downloadingSubmissionId === submission.id
+                                  ? <><Spinner /> Downloading…</>
+                                  : <><DownloadIcon /> Download PDF proof</>}
+                              </button>
+                            ) : (
+                              <span className="pm-table-muted">PDF not available</span>
+                            )}
+                          </div>
+                        </article>
                       ))}
-                    </tbody>
-                  </table>
-                </div>
+                    </div>
+                  )}
+                </>
               )}
             </div>
           </div>
@@ -1427,7 +2152,7 @@ export default function ProductManager({ products, onBack, showToast, onProducts
 
       {/* ── Create / Edit Form Drawer ──────────────── */}
       {showForm && (
-        <div className="pm-overlay" onClick={resetForm}>
+        <div className="pm-overlay">
           <div className="pm-drawer" onClick={e => e.stopPropagation()}>
             <div className="pm-drawer-header">
               <h2>{editingId ? 'Edit product' : 'New product'}</h2>
@@ -1470,22 +2195,24 @@ export default function ProductManager({ products, onBack, showToast, onProducts
                 />
               </div>
 
-              {/* Client */}
-              <div className="pm-field">
-                <label className="pm-label">Client</label>
-                <select
-                  className="pm-input"
-                  value={form.client_slug || ''}
-                  onChange={e => setForm(prev => ({ ...prev, client_slug: e.target.value || undefined }))}
-                >
-                  <option value="">Unassigned / Global</option>
-                  {clients.map(client => (
-                    <option key={client.slug} value={client.slug}>
-                      {client.name} ({client.slug})
-                    </option>
-                  ))}
-                </select>
-              </div>
+              {/* Client — only visible to superusers */}
+              {isSuperuser && (
+                <div className="pm-field">
+                  <label className="pm-label">Client</label>
+                  <select
+                    className="pm-input"
+                    value={form.client_slug || ''}
+                    onChange={e => setForm(prev => ({ ...prev, client_slug: e.target.value || undefined }))}
+                  >
+                    <option value="">Unassigned / Global</option>
+                    {clients.map(client => (
+                      <option key={client.slug} value={client.slug}>
+                        {client.name} ({client.slug})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
 
               {/* Side Images */}
               <div className="pm-field">
@@ -1544,13 +2271,59 @@ export default function ProductManager({ products, onBack, showToast, onProducts
               </div>
 
               <div className="pm-field">
+                <label className="pm-label">Base product color</label>
+                <div className="pm-field-row">
+                  <input
+                    className="pm-input"
+                    placeholder="Color name (e.g. Red)"
+                    value={form.color_name || ''}
+                    onChange={e => setForm(prev => ({ ...prev, color_name: e.target.value }))}
+                  />
+                  <div className="pm-color-code-field">
+                    <input
+                      className="pm-color-picker"
+                      type="color"
+                      value={/^#[0-9a-f]{6}$/i.test(form.color_hex || '') ? form.color_hex! : '#ffffff'}
+                      onChange={e => setForm(prev => ({ ...prev, color_hex: e.target.value.toUpperCase() }))}
+                      aria-label="Choose base product color"
+                    />
+                    <input
+                      className="pm-input pm-input-mono"
+                      placeholder="#FFFFFF"
+                      value={form.color_hex || ''}
+                      onChange={e => setForm(prev => ({ ...prev, color_hex: e.target.value }))}
+                      aria-label="Base product color hex code"
+                    />
+                  </div>
+                </div>
+                <p className="pm-field-help">Names and colors the product’s existing images in the customizer. Leave the name blank to show “Default”.</p>
+              </div>
+
+              <div className="pm-field">
                 <div className="pm-field-heading">
                   <label className="pm-label">Color variants</label>
-                  <button type="button" className="pm-btn pm-btn-ghost xs" onClick={addColorVariant}>
-                    <PlusIcon /> Add color
-                  </button>
+                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
+                    <button
+                      type="button"
+                      className="pm-btn pm-btn-ghost xs"
+                      onClick={requestGenerateAllColor3D}
+                      disabled={
+                        editingId === null
+                        || saving
+                        || generatingAllColorModels !== null
+                        || activeGenerations.has(editingId)
+                        || getMissingColorModels().length === 0
+                      }
+                    >
+                      <CubeIcon />
+                      {generatingAllColorModels === editingId ? 'Generating colors...' : 'Generate all missing 3D models'}
+                    </button>
+                    <button type="button" className="pm-btn pm-btn-ghost xs" onClick={addColorVariant}>
+                      <PlusIcon /> Add color
+                    </button>
+                  </div>
                 </div>
-                <p className="pm-field-help">Add each color once. Zones and the 3D model stay shared on this product ID.</p>
+                <p className="pm-field-help">Generate a separate Tripo model for each color. “Generate all” runs missing color models sequentially; the shared product model remains the fallback.</p>
                 {form.colorVariants.map((color, index) => (
                   <div className="pm-color-variant" key={color.id ?? index}>
                     <div className="pm-field-row">
@@ -1572,6 +2345,39 @@ export default function ProductManager({ products, onBack, showToast, onProducts
                         />
                       </div>
                     </div>
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, marginTop: 8 }}>
+                      <span style={{ fontSize: '0.75rem', color: 'var(--pm-text-muted)' }}>
+                        {editingId !== null && activeGenerations.get(editingId)?.targetVariantId === color.id
+                          ? `${activeGenerations.get(editingId)?.status || 'Generating'} (${activeGenerations.get(editingId)?.progress || 0}%)`
+                          : color.model_3d_url || color.tripo_model_url
+                            ? 'Color-specific 3D model ready'
+                            : color.tripo_status === 'pending'
+                              ? '3D model generation pending'
+                              : color.tripo_status === 'failed'
+                                ? 'Last 3D generation failed'
+                                : 'No color-specific 3D model'}
+                      </span>
+                      <button
+                        type="button"
+                        className="pm-btn pm-btn-ghost xs"
+                        onClick={() => requestGenerateColor3D(color)}
+                        disabled={
+                          editingId === null
+                          || saving
+                          || !color.id
+                          || !color.image_url
+                          || Object.keys(form.colorVariantFiles[index] || {}).length > 0
+                          || activeGenerations.has(editingId)
+                          || color.tripo_status === 'pending'
+                        }
+                        title={!color.id || !color.image_url || Object.keys(form.colorVariantFiles[index] || {}).length > 0
+                          ? 'Save this color and its images first'
+                          : undefined}
+                      >
+                        <CubeIcon />
+                        {color.model_3d_url || color.tripo_model_url ? 'Regenerate 3D' : 'Generate 3D'}
+                      </button>
+                    </div>
                     <div className="pm-color-variant-sides-grid" style={{
                       display: 'grid',
                       gridTemplateColumns: 'repeat(auto-fit, minmax(130px, 1fr))',
@@ -1585,6 +2391,7 @@ export default function ProductManager({ products, onBack, showToast, onProducts
                         const preview = localPreview || savedImage;
                         const imageKey = `${index}-${side}`;
                         const imageLoaded = loadedColorImages[imageKey];
+                        const imageFailed = failedColorImages[imageKey];
 
                         return (
                           <div key={side} style={{
@@ -1599,13 +2406,20 @@ export default function ProductManager({ products, onBack, showToast, onProducts
                             <div className="pm-color-image-preview">
                               {preview ? (
                                 <>
-                                  {!imageLoaded && <span className="pm-image-loader"><span className="pm-spinner dark" /></span>}
-                                  <img
-                                    src={preview}
-                                    alt={`${color.name || 'Color'} ${SIDE_LABELS[side]}`}
-                                    className={imageLoaded ? 'is-loaded' : ''}
-                                    onLoad={() => markColorImageLoaded(index, side)}
-                                  />
+                                  {imageFailed ? (
+                                    <span>Image could not be loaded</span>
+                                  ) : (
+                                    <>
+                                      {!imageLoaded && <span className="pm-image-loader"><span className="pm-spinner dark" /></span>}
+                                      <img
+                                        src={preview}
+                                        alt={`${color.name || 'Color'} ${SIDE_LABELS[side]}`}
+                                        className={imageLoaded ? 'is-loaded' : ''}
+                                        onLoad={() => markColorImageLoaded(index, side)}
+                                        onError={() => markColorImageFailed(index, side)}
+                                      />
+                                    </>
+                                  )}
                                 </>
                               ) : (
                                 <span>No image selected</span>
@@ -1632,7 +2446,15 @@ export default function ProductManager({ products, onBack, showToast, onProducts
                         );
                       })}
                     </div>
-                    <button type="button" className="pm-icon-btn sm danger" title="Remove color" onClick={() => setForm(prev => ({ ...prev, colorVariants: prev.colorVariants.filter((_, colorIndex) => colorIndex !== index) }))}>
+                    <button
+                      type="button"
+                      className="pm-icon-btn sm danger"
+                      title="Remove color"
+                      disabled={
+                        (editingId !== null && activeGenerations.get(editingId)?.targetVariantId === color.id)
+                      }
+                      onClick={() => setForm(prev => ({ ...prev, colorVariants: prev.colorVariants.filter((_, colorIndex) => colorIndex !== index) }))}
+                    >
                       <TrashIcon />
                     </button>
                   </div>
@@ -1697,6 +2519,7 @@ function ChevronsLeftIcon() { return <svg {...iconProps}><path d="M11 17l-5-5 5-
 function ChevronsRightIcon() { return <svg {...iconProps}><path d="M13 17l5-5-5-5M6 17l5-5-5-5" /></svg>; }
 function ListIcon() { return <svg {...iconProps}><path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01" /></svg>; }
 function GridIcon() { return <svg {...iconProps}><rect x="3" y="3" width="7" height="7" rx="1" /><rect x="14" y="3" width="7" height="7" rx="1" /><rect x="3" y="14" width="7" height="7" rx="1" /><rect x="14" y="14" width="7" height="7" rx="1" /></svg>; }
+function HistoryIcon() { return <svg {...iconProps}><path d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z" /></svg>; }
 function Spinner() { return <span className="pm-spinner" />; }
 
 /* ─────────────────────────────────────────────────────────────
@@ -2399,6 +3222,78 @@ const PM_STYLES = `
   padding: 40px 0;
   color: var(--pm-text-muted);
   font-size: 0.8125rem;
+}
+
+/* Customer-submission proof view */
+.pm-modal-wide { width: 860px; max-width: 94vw; }
+.pm-submission-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 14px;
+  padding: 12px;
+  border: 1px solid var(--pm-border);
+  border-radius: var(--pm-radius);
+  background: var(--pm-surface-alt);
+}
+.pm-submission-summary { display: flex; align-items: baseline; gap: 7px; }
+.pm-submission-summary strong { font-size: 1.25rem; color: var(--pm-accent); }
+.pm-submission-summary span { color: var(--pm-text-muted); font-size: 0.8125rem; }
+.pm-submission-download-all { flex-shrink: 0; white-space: nowrap; }
+.pm-submission-filters { display: flex; gap: 8px; align-items: center; }
+.pm-submission-search { width: 230px; }
+.pm-submission-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+.pm-submission-card {
+  display: grid;
+  grid-template-columns: 112px minmax(0, 1fr);
+  min-height: 174px;
+  overflow: hidden;
+  border: 1px solid var(--pm-border);
+  border-radius: var(--pm-radius);
+  background: var(--pm-surface);
+}
+.pm-submission-preview {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 174px;
+  background: #f3f5f7;
+  border-right: 1px solid var(--pm-border);
+  overflow: hidden;
+}
+.pm-submission-preview img { width: 100%; height: 100%; object-fit: cover; }
+.pm-submission-preview-empty { color: var(--pm-text-faint); }
+.pm-submission-card-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  min-width: 0;
+}
+.pm-submission-card-heading { display: flex; justify-content: space-between; gap: 8px; }
+.pm-submission-card-heading strong { display: block; font-size: 0.8125rem; }
+.pm-submission-card-heading span { display: block; margin-top: 2px; color: var(--pm-accent); font-size: 0.75rem; font-weight: 650; }
+.pm-submission-meta {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+  color: var(--pm-text-muted);
+  font-size: 0.75rem;
+}
+.pm-submission-meta span:last-child { grid-column: 1 / -1; }
+.pm-submission-meta b { display: block; color: var(--pm-text-faint); font-size: 0.625rem; text-transform: uppercase; letter-spacing: .04em; }
+.pm-submission-pdf { margin-top: auto; justify-content: center; }
+@media (max-width: 780px) {
+  .pm-submission-toolbar { align-items: stretch; flex-direction: column; }
+  .pm-submission-download-all { justify-content: center; }
+  .pm-submission-filters { flex-direction: column; align-items: stretch; }
+  .pm-submission-search { width: 100%; }
+  .pm-submission-grid { grid-template-columns: 1fr; }
 }
 
 /* Generic table */

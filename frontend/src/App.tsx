@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { useParams, Routes, Route, useNavigate, useLocation } from 'react-router-dom';
+import { useParams, Routes, Route, useLocation } from 'react-router-dom';
 import type { Product, DesignZone } from './types';
 import ProductCustomizer, { type CustomizationData } from './components/ProductCustomizer';
 import SetupPage from './components/SetupPage';
@@ -8,7 +8,8 @@ import ClientManager from './components/ClientManager';
 import MemberManager from './components/MemberManager';
 import UserProfile from './components/UserProfile';
 import Login from './components/Login';
-import { apiFetch } from './utils/apiConfig';
+import { apiFetch, getApiUrl } from './utils/apiConfig';
+import { customerApiFetch } from './utils/customerAuth';
 import './admin-theme.css';
 
 // ------ Client context -----------------------------------------------------------------------
@@ -17,10 +18,15 @@ interface ClientInfo {
   name?: string;
   primary_color?: string;
   isEmbed: boolean;
+  isSuperuser?: boolean;
 }
 
 // ------ Inner app logic (shared between embed & standalone) ----------------------------------------------
-function AppShell({ clientInfo, onLogout }: { clientInfo: ClientInfo, onLogout?: () => void }) {
+function AppShell({ clientInfo, onLogout, presentationMode = false }: {
+  clientInfo: ClientInfo;
+  onLogout?: () => void;
+  presentationMode?: boolean;
+}) {
   type Page = 'gallery' | 'setup' | 'customizer' | 'manage-products' | 'manage-clients' | 'manage-members' | 'user-profile';
   const [currentPage, setCurrentPage] = useState<Page>('setup');
   const [showSignOutConfirm, setShowSignOutConfirm] = useState(false);
@@ -52,9 +58,12 @@ function AppShell({ clientInfo, onLogout }: { clientInfo: ClientInfo, onLogout?:
       ? `/api/products/?client=${clientInfo.slug}`
       : '/api/products/';
 
-    apiFetch(url)
+    (presentationMode ? fetch(getApiUrl(url)) : apiFetch(url))
       .then(res => res.json())
-      .then(data => { setProducts(data); setLoading(false); })
+      .then(data => {
+        setProducts(presentationMode ? data.slice(0, 5) : data);
+        setLoading(false);
+      })
       .catch(err => {
         console.error('Error fetching products:', err);
         showToast(' Failed to load products.');
@@ -64,18 +73,19 @@ function AppShell({ clientInfo, onLogout }: { clientInfo: ClientInfo, onLogout?:
 
   useEffect(() => {
     fetchProducts();
-  }, [clientInfo.slug]);
+  }, [clientInfo.slug, presentationMode]);
 
   const hasPendingTripo = products.some(p => p.tripo_status === 'pending');
+  const hasPendingVideo = products.some(p => p.gemini_video_status === 'generating');
   useEffect(() => {
-    if (!hasPendingTripo) return;
+    if (!hasPendingTripo && !hasPendingVideo) return;
 
     const intervalId = setInterval(() => {
       fetchProducts();
     }, 10000); // Poll every 10 seconds
 
     return () => clearInterval(intervalId);
-  }, [hasPendingTripo, clientInfo.slug]);
+  }, [hasPendingTripo, hasPendingVideo, clientInfo.slug]);
 
   useEffect(() => {
     if (!clientInfo.isEmbed || products.length === 0 || selectedProduct) {
@@ -115,7 +125,7 @@ function AppShell({ clientInfo, onLogout }: { clientInfo: ClientInfo, onLogout?:
   }, [clientInfo.isEmbed, currentPage]);
 
   const handleSelectProduct = (prod: Product) => {
-    if (!clientInfo.isEmbed) {
+    if (!clientInfo.isEmbed && !presentationMode) {
       setCurrentPage('setup');
       return;
     }
@@ -123,9 +133,21 @@ function AppShell({ clientInfo, onLogout }: { clientInfo: ClientInfo, onLogout?:
     setLoading(true);
     setSelectedProduct(prod);
 
-    apiFetch(`/api/zones/${prod.id}/`)
+    (presentationMode ? fetch(getApiUrl(`/api/zones/${prod.id}/`)) : apiFetch(`/api/zones/${prod.id}/`))
       .then(res => res.json())
       .then(data => {
+        setSelectedProduct(current => {
+          if (!current || current.id !== prod.id) return current;
+          return {
+            ...current,
+            image_url: data.image_url ?? current.image_url,
+            back_image_url: data.back_image_url ?? current.back_image_url,
+            left_image_url: data.left_image_url ?? current.left_image_url,
+            right_image_url: data.right_image_url ?? current.right_image_url,
+            top_image_url: data.top_image_url ?? current.top_image_url,
+            color_variants: data.color_variants ?? current.color_variants,
+          };
+        });
         const parsedZones = (data.zones || []).map((z: any) => ({
           ...z,
           point3d: typeof z.point3d === 'string' ? JSON.parse(z.point3d) : z.point3d,
@@ -144,6 +166,11 @@ function AppShell({ clientInfo, onLogout }: { clientInfo: ClientInfo, onLogout?:
       });
   };
 
+  useEffect(() => {
+    if (!presentationMode || loading || products.length === 0 || selectedProduct) return;
+    handleSelectProduct(products[0]);
+  }, [presentationMode, loading, products, selectedProduct]);
+
   const goSetup = () => {
     setCurrentPage('setup');
     setSelectedProduct(null);
@@ -154,7 +181,7 @@ function AppShell({ clientInfo, onLogout }: { clientInfo: ClientInfo, onLogout?:
   const handleFinishDesign = async (data: CustomizationData) => {
     const payload = {
       event: 'DESIGN_COMPLETE',
-      clientSlug: clientInfo.slug,
+      clientSlug: selectedProduct?.client_slug || clientInfo.slug,
       productId: selectedProduct?.id,
       productName: selectedProduct?.name,
       designPreviewUrl: data.snapshotDataUrl,
@@ -171,7 +198,8 @@ function AppShell({ clientInfo, onLogout }: { clientInfo: ClientInfo, onLogout?:
 
     // Persist the design submission to the backend for order/preview tracking.
     try {
-      const response = await apiFetch('/api/design-submissions/', {
+      const submitRequest = clientInfo.isEmbed ? customerApiFetch : apiFetch;
+      const response = await submitRequest('/api/design-submissions/', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
@@ -186,20 +214,19 @@ function AppShell({ clientInfo, onLogout }: { clientInfo: ClientInfo, onLogout?:
 
     if (window.opener && window.opener !== window) {
       window.opener.postMessage(payload, '*');
-      showToast('Design sent to cart!');
-      setTimeout(() => window.close(), 1500); // Close popup after a delay
+      showToast('✅ Design sent to cart!');
     } else if (window.parent !== window) {
       window.parent.postMessage(payload, '*');
-      showToast('Design sent to cart!');
+      showToast('✅ Design sent to cart!');
     } else {
-      showToast('Design saved successfully.');
+      showToast('✅ Design saved successfully.');
     }
   };
 
   return (
     <>
       {/* Header — hidden in embed mode for a clean iframe */}
-      {!clientInfo.isEmbed && currentPage !== 'customizer' && (
+      {!clientInfo.isEmbed && !presentationMode && currentPage !== 'customizer' && (
         <header>
           <span className="logo" onClick={goSetup}>Neura 3D</span>
           <nav>
@@ -209,9 +236,11 @@ function AppShell({ clientInfo, onLogout }: { clientInfo: ClientInfo, onLogout?:
             <span className={`nav-link ${currentPage === 'manage-products' ? 'active' : ''}`} onClick={() => setCurrentPage('manage-products')}>
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"></path><polyline points="3.27 6.96 12 12.01 20.73 6.96"></polyline><line x1="12" y1="22.08" x2="12" y2="12"></line></svg> Products
             </span>
-            <span className={`nav-link ${currentPage === 'manage-clients' ? 'active' : ''}`} onClick={() => setCurrentPage('manage-clients')}>
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"></path><circle cx="12" cy="7" r="4"></circle></svg> Clients
-            </span>
+            {clientInfo.isSuperuser && (
+              <span className={`nav-link ${currentPage === 'manage-clients' ? 'active' : ''}`} onClick={() => setCurrentPage('manage-clients')}>
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"></path><circle cx="12" cy="7" r="4"></circle></svg> Clients
+              </span>
+            )}
             <span className={`nav-link ${currentPage === 'manage-members' ? 'active' : ''}`} onClick={() => setCurrentPage('manage-members')}>
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"></path><circle cx="9" cy="7" r="4"></circle><path d="M23 21v-2a4 4 0 0 0-3-3.87"></path><path d="M16 3.13a4 4 0 0 1 0 7.75"></path></svg> Members
             </span>
@@ -238,13 +267,29 @@ function AppShell({ clientInfo, onLogout }: { clientInfo: ClientInfo, onLogout?:
 
       <div className={`app ${['customizer', 'manage-products'].includes(currentPage) ? 'app--customizer' : ''} ${['setup', 'manage-products', 'manage-clients', 'manage-members', 'user-profile'].includes(currentPage) ? 'app--admin' : ''} ${clientInfo.isEmbed ? 'app--embed' : ''}`}>
         {loading && (
-          <div className="loading-overlay">
-            <div className="spinner" />
-            <p>Loading...</p>
+          <div className="app-loading-screen" role="status" aria-live="polite">
+            <div className="app-loading-card">
+              <div className="app-loading-mark" aria-hidden="true">
+                <svg viewBox="0 0 32 32" fill="none">
+                  <path d="M16 3.5 28 10v12L16 28.5 4 22V10L16 3.5Z" />
+                  <path d="m4.5 10.25 11.5 6.5 11.5-6.5M16 17v11" />
+                  <path d="m10 6.8 12 6.7v5.2" />
+                </svg>
+              </div>
+              <div className="app-loading-copy">
+                <span className="app-loading-brand">NEURA 3D</span>
+                <h1>Preparing your workspace</h1>
+                <p>Loading products and customizer tools</p>
+              </div>
+              <div className="app-loading-progress" aria-hidden="true">
+                <span />
+              </div>
+              <span className="app-loading-status">Just a moment</span>
+            </div>
           </div>
         )}
 
-        {currentPage === 'setup' && !clientInfo.isEmbed && !loading && (
+        {currentPage === 'setup' && !clientInfo.isEmbed && !presentationMode && !loading && (
           <SetupPage
             products={products}
             showToast={showToast}
@@ -254,6 +299,7 @@ function AppShell({ clientInfo, onLogout }: { clientInfo: ClientInfo, onLogout?:
 
         {currentPage === 'customizer' && selectedProduct && !loading && (
           <ProductCustomizer
+            key={selectedProduct.id}
             product={selectedProduct}
             zones={zones}
             onBack={goSetup}
@@ -261,7 +307,16 @@ function AppShell({ clientInfo, onLogout }: { clientInfo: ClientInfo, onLogout?:
             isEmbed={clientInfo.isEmbed}
             clientName={clientInfo.name}
             onFinishDesign={handleFinishDesign}
+            presentationProducts={presentationMode ? products : undefined}
+            onPresentationProductChange={presentationMode ? handleSelectProduct : undefined}
           />
+        )}
+
+        {presentationMode && !loading && products.length === 0 && (
+          <div className="presentation-empty">
+            <h1>No Demo products are available</h1>
+            <p>Add active products to the Demo client to use this presentation link.</p>
+          </div>
         )}
 
         {currentPage === 'manage-products' && !clientInfo.isEmbed && !loading && (
@@ -270,6 +325,7 @@ function AppShell({ clientInfo, onLogout }: { clientInfo: ClientInfo, onLogout?:
             onBack={goSetup}
             showToast={showToast}
             onProductsChange={setProducts}
+            isSuperuser={clientInfo.isSuperuser}
           />
         )}
         {currentPage === 'manage-clients' && !clientInfo.isEmbed && !loading && (
@@ -344,15 +400,34 @@ function EmbedApp() {
   return <AppShell clientInfo={clientInfo} />;
 }
 
+function PresentationApp() {
+  return (
+    <AppShell
+      clientInfo={{ slug: 'demo', name: 'Neura 3D', isEmbed: true }}
+      presentationMode
+    />
+  );
+}
+
 // Standalone (admin) app 
 function StandaloneApp() {
   const [isAuthenticated, setIsAuthenticated] = useState(!!localStorage.getItem('access_token'));
+  const [isSuperuser, setIsSuperuser] = useState(false);
 
   useEffect(() => {
     const handleLogout = () => setIsAuthenticated(false);
     window.addEventListener('auth-logout', handleLogout);
     return () => window.removeEventListener('auth-logout', handleLogout);
   }, []);
+
+  useEffect(() => {
+    if (isAuthenticated) {
+      apiFetch('/api/auth/me/')
+        .then(res => res.json())
+        .then(data => setIsSuperuser(!!data.is_superuser))
+        .catch(() => setIsSuperuser(false));
+    }
+  }, [isAuthenticated]);
 
   if (!isAuthenticated) {
     return <Login onLoginSuccess={() => setIsAuthenticated(true)} />;
@@ -364,7 +439,7 @@ function StandaloneApp() {
     setIsAuthenticated(false);
   };
 
-  const clientInfo: ClientInfo = { slug: '', isEmbed: false };
+  const clientInfo: ClientInfo = { slug: '', isEmbed: false, isSuperuser };
   return <AppShell clientInfo={clientInfo} onLogout={handleManualLogout} />;
 }
 
@@ -372,6 +447,7 @@ function StandaloneApp() {
 export default function App() {
   return (
     <Routes>
+      <Route path="/presentation/demo" element={<PresentationApp />} />
       <Route path="/embed/:clientSlug/*" element={<EmbedApp />} />
       <Route path="/*" element={<StandaloneApp />} />
     </Routes>

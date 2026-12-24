@@ -95,7 +95,7 @@ STATICFILES_DIRS = [BASE_DIR / 'static']
 STATIC_ROOT = BASE_DIR / 'staticfiles'
 
 MEDIA_URL = '/media/'
-MEDIA_ROOT = BASE_DIR / 'media'
+MEDIA_ROOT = Path(os.getenv('DJANGO_MEDIA_ROOT', str(BASE_DIR / 'media'))).expanduser().resolve()
 
 DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 
@@ -121,6 +121,11 @@ TRIPO_API_KEY = os.getenv('TRIPO_API_KEY', '')
 if not TRIPO_API_KEY:
     import logging
     logging.getLogger(__name__).warning('TRIPO_API_KEY is not set — 3D generation will not work.')
+
+GEMINI_API_KEY = os.getenv('GEMINI_API_KEY', '')
+if not GEMINI_API_KEY:
+    import logging
+    logging.getLogger(__name__).warning('GEMINI_API_KEY is not set — Gemini video generation will not work.')
 
 
 # DRF & JWT Configuration

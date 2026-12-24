@@ -5,7 +5,6 @@ import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment';
 import { Maximize2, RotateCcw, ZoomIn, ZoomOut, Play, Pause, Maximize, Minimize, Loader2 } from 'lucide-react';
 import type { Product, SideKey } from '../types';
-import { ALL_SIDES } from '../types';
 import type { ShapeType } from '../utils/threeBuilders';
 import {
   buildFallbackShape,
@@ -196,6 +195,7 @@ export default function ThreeViewport({
           finalizeModel(modelGroup);
           onModelBuilt?.();
           setIsModelLoading(false);
+          requestAnimationFrame(() => fitModelToView(modelGroup));
         },
       });
     } else {
@@ -203,7 +203,23 @@ export default function ThreeViewport({
       finalizeModel(modelGroup);
       onModelBuilt?.();
       setIsModelLoading(false);
+      requestAnimationFrame(() => fitModelToView(modelGroup));
     }
+  };
+
+  const fitModelToView = (modelGroup: THREE.Group) => {
+    const ref = threeRef.current;
+    if (!ref) return;
+
+    const box = new THREE.Box3().setFromObject(modelGroup);
+    if (box.isEmpty()) return;
+    const sphere = box.getBoundingSphere(new THREE.Sphere());
+    const radius = Math.max(sphere.radius, 0.5);
+
+    ref.controls.target.set(sphere.center.x, sphere.center.y - radius * 0.28, sphere.center.z);
+    ref.camera.position.set(sphere.center.x, sphere.center.y - radius * 0.28 + radius * 0.12, sphere.center.z + radius * 2.2);
+    ref.controls.update();
+    updateZoomDisplay();
   };
 
   const updateZoomDisplay = () => {
@@ -242,15 +258,8 @@ export default function ThreeViewport({
   };
 
   const fitView = () => {
-    const ref = threeRef.current;
-    if (!ref) return;
-    const box = new THREE.Box3().setFromObject(ref.modelGroup);
-    const sphere = box.getBoundingSphere(new THREE.Sphere());
-    const radius = sphere.radius || 2.4;
-    ref.controls.target.copy(sphere.center);
-    ref.camera.position.set(sphere.center.x, sphere.center.y + radius * 0.25, sphere.center.z + radius * 2.4);
-    ref.controls.update();
-    updateZoomDisplay();
+    const modelGroup = threeRef.current?.modelGroup;
+    if (modelGroup) fitModelToView(modelGroup);
   };
 
   useEffect(() => {
@@ -273,14 +282,16 @@ export default function ThreeViewport({
     );
     camera.position.set(0, 3, 8);
 
-    const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+    const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, powerPreference: 'high-performance' });
     renderer.setSize(container.clientWidth, container.clientHeight);
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.5));
-    renderer.shadowMap.enabled = true;
-    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    // Capped at 1.0 — higher DPR doubles/quadruples pixel fill-rate with
+    // minimal visible quality gain. This is the single biggest frame-time win.
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.0));
+    // Shadows require a separate shadow-map render pass (2–3× slower per frame).
+    // Disable them — IBL + ambient/directional lighting is sufficient quality.
+    renderer.shadowMap.enabled = false;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 1.1;
-    // Correct output color space — without this, PBR textures render darker than intended.
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     container.appendChild(renderer.domElement);
 
@@ -303,23 +314,15 @@ export default function ThreeViewport({
     controls.addEventListener('start', () => { transitionRef.current = false; });
     controls.addEventListener('change', updateZoomDisplay);
 
-    const ambientLight = new THREE.AmbientLight(0xffffff, 0.8);
+    const ambientLight = new THREE.AmbientLight(0xffffff, 0.9);
     scene.add(ambientLight);
 
-    const dirLight1 = new THREE.DirectionalLight(0xffffff, 1.0);
+    // Single directional light — shadow-casting is disabled, so a second fill
+    // light is not needed (IBL from RoomEnvironment handles indirect lighting).
+    const dirLight1 = new THREE.DirectionalLight(0xffffff, 1.1);
     dirLight1.position.set(4, 7, 4);
-    dirLight1.castShadow = true;
-    dirLight1.shadow.mapSize.set(1024, 1024);
-    dirLight1.shadow.camera.near = 0.5;
-    dirLight1.shadow.camera.far = 15;
-    dirLight1.shadow.camera.left = dirLight1.shadow.camera.bottom = -4;
-    dirLight1.shadow.camera.right = dirLight1.shadow.camera.top = 4;
-    dirLight1.shadow.bias = -0.0005;
+    // castShadow intentionally false — shadows disabled on renderer above.
     scene.add(dirLight1);
-
-    const dirLight2 = new THREE.DirectionalLight(0xffffff, 0.4);
-    dirLight2.position.set(-4, 5, -4);
-    scene.add(dirLight2);
 
 
 

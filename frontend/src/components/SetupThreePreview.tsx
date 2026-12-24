@@ -3,12 +3,11 @@ import * as THREE from 'three';
 // @ts-ignore
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls';
 // @ts-ignore
-import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader';
-// @ts-ignore
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment';
 import { DecalGeometry } from 'three/examples/jsm/geometries/DecalGeometry.js';
 import type { Product, SetupZone, SideKey } from '../types';
 import { resolveMediaUrl } from '../utils/apiConfig';
+import { loadGLB } from '../utils/modelLoader';
 // ── Props ─────────────────────────────────────────────────────────────────────
 
 interface Props {
@@ -31,7 +30,14 @@ interface Props {
     size3d?: [number, number, number]
   ) => void;
   onDeleteZone?: (index: number) => void;
+  activeZoneIndex?: number | null;
   onReady?: () => void;
+  /**
+   * A ref whose .current is true whenever the user is dragging a 2D zone
+   * handle. While true, SetupThreePreview skips expensive DecalGeometry
+   * rebuilds so 2D dragging stays perfectly smooth.
+   */
+  isDraggingZone?: React.RefObject<boolean>;
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -76,8 +82,8 @@ function buildCompositeCanvas(
   sideName: string,
   zones: SetupZone[],
   productName: string,
-  W = 1024,
-  H = 1024,
+  W = 512,
+  H = 512,
   physicalSide?: string  // if provided, filter by physical side instead of sideName
 ): HTMLCanvasElement {
   const canvas = document.createElement('canvas');
@@ -151,6 +157,8 @@ function buildCompositeCanvas(
 // ── Composite canvas builder (Single Decal texture) ───────────────────────────
 
 function buildDecalTexture(): THREE.CanvasTexture {
+  // 1024×1024 — needed so the "IMPRINT ZONE" label text renders crisply
+  // on curved/large GLTF surfaces. 512×512 made it blurry/illegible.
   const W = 1024;
   const H = 1024;
   const canvas = document.createElement('canvas');
@@ -231,10 +239,13 @@ export default function SetupThreePreview({
   zoneMode,
   onZonePlaced,
   onDeleteZone,
+  activeZoneIndex,
   onReady,
+  isDraggingZone,
 }: Props) {
   const containerRef = useRef<HTMLDivElement>(null);
   const buttonRefs = useRef<(HTMLButtonElement | null)[]>([]);
+  const zoneNameRefs = useRef<(HTMLDivElement | null)[]>([]);
   const decalCursorRef = useRef<HTMLDivElement>(null);
   const rendererRef = useRef<THREE.WebGLRenderer | null>(null);
   const sceneRef = useRef<THREE.Scene | null>(null);
@@ -250,6 +261,23 @@ export default function SetupThreePreview({
   // Disposed on unmount along with the generator itself.
   const envTextureRef = useRef<THREE.Texture | null>(null);
   const pmremGeneratorRef = useRef<THREE.PMREMGenerator | null>(null);
+
+  // ── Performance: demand-driven rendering ──────────────────────────────────
+  // Set to true whenever the scene changes so the animate loop only calls
+  // renderer.render() when there is actually something new to draw.
+  const needsRenderRef = useRef(true);
+
+  // Cached renderer canvas rect — updated by ResizeObserver instead of
+  // querying getBoundingClientRect() on every animation frame.
+  const canvasRectRef = useRef<DOMRect | null>(null);
+
+  // Pre-allocated scratch objects reused every frame to avoid GC pressure.
+  const _scratchVec = useRef(new THREE.Vector3());
+  const _scratchMat = useRef(new THREE.Matrix4());
+
+  // Debounce handle for updateTextures so rapid prop changes don't rebuild
+  // canvases (heavy canvas 2D operations) on every keystroke.
+  const textureDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Cylinder combined canvas (2048×1024, 4 horizontal quadrants)
   const cylCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -273,6 +301,7 @@ export default function SetupThreePreview({
   const zoneModeRef = useRef(zoneMode);
   const currentSideRef = useRef(currentSide);
   const zonesRef = useRef(zones);
+  const activeZoneIndexRef = useRef(activeZoneIndex);
   const productRef = useRef(product);
   const onZonePlacedRef = useRef(onZonePlaced);
   const dominantColorRef = useRef(dominantColor);
@@ -291,6 +320,7 @@ export default function SetupThreePreview({
   // updateTextures()). Tracked here so they can be cleanly removed/disposed
   // on every texture update, on product change, and on unmount.
   const decalMeshesRef = useRef<THREE.Mesh[]>([]);
+  const lastDecalSigRef = useRef('');
 
   // ── Drag state ─────────────────────────────────────────────────────────────
   const isDraggingRef = useRef(false);
@@ -304,13 +334,17 @@ export default function SetupThreePreview({
   useEffect(() => { zoneHRef.current = zone3DHeight; }, [zone3DHeight]);
   useEffect(() => { zoneModeRef.current = zoneMode; }, [zoneMode]);
   useEffect(() => { currentSideRef.current = currentSide; }, [currentSide]);
-  useEffect(() => { zonesRef.current = zones; }, [zones]);
+  useEffect(() => { zonesRef.current = zones; needsRenderRef.current = true; }, [zones]);
   useEffect(() => { productRef.current = product; }, [product]);
   useEffect(() => { onZonePlacedRef.current = onZonePlaced; }, [onZonePlaced]);
   useEffect(() => {
     dominantColorRef.current = dominantColor;
     // Re-apply materials/textures now that we have (or updated) the real color.
-    updateTextures();
+    if (textureDebounceRef.current) clearTimeout(textureDebounceRef.current);
+    textureDebounceRef.current = setTimeout(() => {
+      updateTextures();
+      needsRenderRef.current = true;
+    }, 16);
   }, [dominantColor]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // ── Disable/enable OrbitControls when selection mode toggles ──────────────
@@ -339,12 +373,35 @@ export default function SetupThreePreview({
     transitionRef.current = true;
   }, [currentSide, zones]);
 
-  // ── Texture update whenever zones or imagesReady change ───────────────────
+  // ── Texture update whenever zones or imagesReady change (debounced) ────────
+  // KEY PERFORMANCE RULE: while a 2D zone handle is being dragged, zones
+  // changes fire on every pointer-move pixel. Rebuilding DecalGeometry at 60
+  // fps is extremely expensive. We skip the rebuild entirely during the drag
+  // and schedule it for 500 ms after the last change instead — invisible to
+  // the user because the 3D view is not the focus of attention while dragging
+  // in the 2D panel.
   useEffect(() => {
-    updateTextures();
+    if (textureDebounceRef.current) clearTimeout(textureDebounceRef.current);
+    // Choose debounce delay: long when dragging (suppress mid-drag rebuilds),
+    // short when the user is not interacting (zones added/removed).
+    const delay = isDraggingZone?.current ? 500 : 60;
+
+    const attemptUpdate = () => {
+      // Re-check drag state at the time the timer fires in case drag already ended, or is still ongoing
+      if (isDraggingZone?.current) {
+        // Still dragging — push back further to avoid queuing a stale rebuild
+        textureDebounceRef.current = setTimeout(attemptUpdate, 300);
+        return;
+      }
+      updateTextures();
+      needsRenderRef.current = true;
+    };
+
+    textureDebounceRef.current = setTimeout(attemptUpdate, delay);
   }, [zones, imagesReady]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // ── Init Three.js scene (once per product mount) ───────────────────────────
+  // eslint-disable-next-line react-hooks/exhaustive-deps
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
@@ -362,16 +419,16 @@ export default function SetupThreePreview({
     cameraRef.current = camera;
 
     // ── Renderer ──
-    const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+    const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, powerPreference: 'high-performance' });
     renderer.setSize(w, h);
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.5));
-    renderer.shadowMap.enabled = true;
-    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    // Cap at 1.0 on high-DPI screens — going higher doubles/quadruples GPU
+    // fill-rate for no visible benefit in the setup preview.
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.0));
+    // Shadows are costly (PCFSoftShadowMap = 3 passes). Disable for the setup
+    // view — it is an admin tool, visual fidelity is less critical than speed.
+    renderer.shadowMap.enabled = false;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 1.1;
-    // Correct output color space — without this, PBR textures/colors can
-    // render darker/duller than intended, compounding the "black metallic
-    // model" issue below.
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     rendererRef.current = renderer;
     el.appendChild(renderer.domElement);
@@ -387,24 +444,18 @@ export default function SetupThreePreview({
     const controls = new OrbitControls(camera, renderer.domElement);
     controls.enableDamping = true;
     controls.dampingFactor = 0.05;
-    controls.addEventListener('start', () => { transitionRef.current = false; });
+    // Mark dirty whenever the user starts or continues interacting
+    controls.addEventListener('start', () => { transitionRef.current = false; needsRenderRef.current = true; });
+    controls.addEventListener('change', () => { needsRenderRef.current = true; });
     controlsRef.current = controls;
 
-    // ── Lights ──
-    scene.add(new THREE.AmbientLight(0xffffff, 0.65));
-    const dir1 = new THREE.DirectionalLight(0xffffff, 0.85);
+    // ── Lights — minimal set: IBL handles most of it ──
+    // Shadows are disabled so no need for a shadow-casting light.
+    scene.add(new THREE.AmbientLight(0xffffff, 0.6));
+    const dir1 = new THREE.DirectionalLight(0xffffff, 0.9);
     dir1.position.set(4, 7, 4);
-    dir1.castShadow = true;
-    dir1.shadow.mapSize.set(1024, 1024);
-    dir1.shadow.camera.near = 0.5;
-    dir1.shadow.camera.far = 15;
-    dir1.shadow.camera.left = dir1.shadow.camera.bottom = -4;
-    dir1.shadow.camera.right = dir1.shadow.camera.top = 4;
-    dir1.shadow.bias = -0.0005;
+    // castShadow intentionally left false — see renderer.shadowMap.enabled above.
     scene.add(dir1);
-    const dir2 = new THREE.DirectionalLight(0xffffff, 0.2);
-    dir2.position.set(-4, 5, -4);
-    scene.add(dir2);
 
 
 
@@ -419,20 +470,34 @@ export default function SetupThreePreview({
       camera.aspect = W / H;
       camera.updateProjectionMatrix();
       renderer.setSize(W, H);
+      // Update cached canvas rect after resize
+      canvasRectRef.current = renderer.domElement.getBoundingClientRect();
+      needsRenderRef.current = true;
     };
     window.addEventListener('resize', onResize);
     // Also trigger once after mount to handle initial height
     const resizeObserver = new ResizeObserver(onResize);
     resizeObserver.observe(el);
 
-    // ── Animation loop ──
+    // Prime the cached rect immediately
+    canvasRectRef.current = renderer.domElement.getBoundingClientRect();
+
+    // ── Animation loop (demand-driven) ────────────────────────────────────────
+    // Only calls renderer.render() when the scene is actually dirty — this
+    // eliminates the main source of post-load lag (continuous GPU thrashing
+    // even when the model is completely still).
     const SPEED = 0.08;
+    // Pre-allocate scratch Vector3 for camera direction — shared across frames
+    const _camDir = new THREE.Vector3();
     const animate = () => {
       frameRef.current = requestAnimationFrame(animate);
-      controls.update();
+
+      const controlsNeedUpdate = controls.update(); // returns true when damping is still settling
+      if (controlsNeedUpdate) needsRenderRef.current = true;
 
       const grp = modelGroupRef.current;
       if (grp && transitionRef.current) {
+        needsRenderRef.current = true;
         const t = targetRotRef.current;
         grp.rotation.x += (t.x - grp.rotation.x) * SPEED;
         grp.rotation.y += (t.y - grp.rotation.y) * SPEED;
@@ -447,44 +512,62 @@ export default function SetupThreePreview({
         }
       }
 
-      // Update 3D zone delete buttons positions without React re-renders
-      if (isGltfModelRef.current && camera && grp && renderer) {
-        const rect = renderer.domElement.getBoundingClientRect();
-        zonesRef.current.forEach((z, idx) => {
-          if (z.source === '3d' && z.point3d) {
-            const btn = buttonRefs.current[idx];
-            if (btn) {
-              const pt = new THREE.Vector3(...z.point3d);
-              pt.applyMatrix4(grp.matrixWorld);
+      // Update 3D zone delete button positions without React re-renders.
+      // Use the cached rect (updated by ResizeObserver) instead of
+      // querying getBoundingClientRect() every frame (expensive layout call).
+      if (isGltfModelRef.current && grp && renderer) {
+        const rect = canvasRectRef.current;
+        if (rect && needsRenderRef.current) { // Only recalculate when we're about to render
+          camera.getWorldDirection(_camDir);
+          zonesRef.current.forEach((z, idx) => {
+            if (z.source === '3d' && z.point3d) {
+              const btn = buttonRefs.current[idx];
+              if (btn) {
+                // Reuse pre-allocated scratch vectors to avoid per-frame GC
+                const pt = _scratchVec.current.set(...z.point3d);
+                pt.applyMatrix4(grp.matrixWorld);
 
-              // Lightweight occlusion check: is the surface pointing away from the camera?
-              let isFacingAway = false;
-              if (z.normal3d) {
-                const normal = new THREE.Vector3(...z.normal3d).transformDirection(grp.matrixWorld).normalize();
-                const camDir = new THREE.Vector3();
-                camera.getWorldDirection(camDir); // vector pointing INTO the scene (away from camera)
-                // If the normal is pointing in the same direction as the camera's look vector, it's on the back side.
-                if (normal.dot(camDir) > 0.15) {
-                  isFacingAway = true;
+                // Lightweight occlusion check: is the surface pointing away from camera?
+                let isFacingAway = false;
+                if (z.normal3d) {
+                  const normal = _scratchMat.current.extractBasis(
+                    new THREE.Vector3(), new THREE.Vector3(), new THREE.Vector3()
+                  );
+                  const nrm = new THREE.Vector3(...z.normal3d).transformDirection(grp.matrixWorld).normalize();
+                  if (nrm.dot(_camDir) > 0.15) isFacingAway = true;
+                  // Restore pt after scratch reuse
+                  pt.set(...z.point3d).applyMatrix4(grp.matrixWorld);
+                }
+
+                pt.project(camera);
+                if (pt.z > 1.0 || pt.z < -1.0 || isFacingAway) {
+                  btn.style.display = 'none';
+                } else {
+                  const sx = (pt.x * 0.5 + 0.5) * rect.width;
+                  const sy = (-(pt.y * 0.5) + 0.5) * rect.height;
+                  btn.style.display = 'flex';
+                  btn.style.left = `${sx}px`;
+                  btn.style.top = `${sy}px`;
+
+                  const name = zoneNameRefs.current[idx];
+                  if (name) {
+                    const isActive = activeZoneIndexRef.current === idx;
+                    name.style.display = isActive ? 'block' : 'none';
+                    name.style.left = `${sx}px`;
+                    name.style.top = `${sy - 30}px`;
+                  }
                 }
               }
-
-              pt.project(camera);
-              if (pt.z > 1.0 || pt.z < -1.0 || isFacingAway) {
-                btn.style.display = 'none';
-              } else {
-                const sx = (pt.x * 0.5 + 0.5) * rect.width;
-                const sy = (-(pt.y * 0.5) + 0.5) * rect.height;
-                btn.style.display = 'flex';
-                btn.style.left = `${sx}px`;
-                btn.style.top = `${sy}px`;
-              }
             }
-          }
-        });
+          });
+        }
       }
 
-      renderer.render(scene, camera);
+      // Only submit a draw call when something actually changed
+      if (needsRenderRef.current) {
+        renderer.render(scene, camera);
+        needsRenderRef.current = false;
+      }
     };
     animate();
 
@@ -660,6 +743,9 @@ export default function SetupThreePreview({
 
     return () => {
       cancelAnimationFrame(frameRef.current);
+      // Cancel any pending debounced texture rebuild so it doesn't fire
+      // after the renderer has been disposed.
+      if (textureDebounceRef.current) clearTimeout(textureDebounceRef.current);
       window.removeEventListener('resize', onResize);
       canvas.removeEventListener('mousedown', onMouseDown);
       canvas.removeEventListener('mousemove', onMouseMove);
@@ -695,7 +781,7 @@ export default function SetupThreePreview({
       if (el.contains(canvas)) el.removeChild(canvas);
       rendererRef.current = null;
     };
-  }, [product]); // re-init when product changes
+  }, [product.id]); // eslint-disable-line react-hooks/exhaustive-deps  — re-init only when product identity changes
 
   // ── Place zone from a raycaster hit ───────────────────────────────────────
 
@@ -773,8 +859,10 @@ export default function SetupThreePreview({
   function getCylCanvas(): HTMLCanvasElement {
     if (!cylCanvasRef.current) {
       const c = document.createElement('canvas');
-      c.width = 2048;
-      c.height = 1024;
+      // 1024×512 instead of 2048×1024 — quarter the texture memory/fill-rate.
+      // Zone overlay labels are still legible at this size.
+      c.width = 1024;
+      c.height = 512;
       cylCanvasRef.current = c;
     }
     return cylCanvasRef.current;
@@ -802,6 +890,15 @@ export default function SetupThreePreview({
 
     // Handle GLTF models with real scanned textures/materials
     if (isGltfModelRef.current) {
+      // Signature-guard: skip the expensive decal rebuild when nothing changed
+      const sig = JSON.stringify(
+        zonesRef.current
+          .filter((z) => z.source === '3d' && z.point3d)
+          .map((z) => [z.point3d, z.normal3d, z.size3d, z.angle])
+      );
+      if (sig === lastDecalSigRef.current) return;
+      lastDecalSigRef.current = sig;
+
       // Remove any previously placed zone planes before rebuilding
       clearDecals();
 
@@ -857,7 +954,11 @@ export default function SetupThreePreview({
         let geo: THREE.BufferGeometry;
         if (targetMesh) {
           const orientation = new THREE.Euler().setFromQuaternion(quat);
-          const size = new THREE.Vector3(sW, sH, Math.max(sW, sH) * 2.0);
+          // Depth of 0.8× provides a perfect balance: it's deep enough to wrap around 
+          // highly curved items (like backpacks) without cropping corners, but shallow 
+          // enough (along with FrontSide culling) to not bleed through to the back of 
+          // average-thickness models like shirts or thin bags.
+          const size = new THREE.Vector3(sW, sH, Math.max(sW, sH) * 0.8);
           try {
             geo = new DecalGeometry(targetMesh, localPt, orientation, size);
           } catch (e) {
@@ -873,6 +974,7 @@ export default function SetupThreePreview({
           transparent: true,
           depthTest: true,
           depthWrite: false,
+          side: THREE.FrontSide,
           polygonOffset: true,
           polygonOffsetFactor: -4,
           polygonOffsetUnits: -4,
@@ -901,20 +1003,21 @@ export default function SetupThreePreview({
     if (shapeTypeRef.current === 'cylinder') {
       const cyl = getCylCanvas();
       const ctx = cyl.getContext('2d')!;
+      // cyl is now 1024×512 — each quadrant is 256×512
       ctx.fillStyle = getProductBaseHex(pName, dominantColorRef.current);
-      ctx.fillRect(0, 0, 2048, 1024);
+      ctx.fillRect(0, 0, 1024, 512);
 
       const order: { side: string; x: number }[] = [
         { side: 'back', x: 0 },
-        { side: 'right', x: 512 },
-        { side: 'front', x: 1024 },
-        { side: 'left', x: 1536 },
+        { side: 'right', x: 256 },
+        { side: 'front', x: 512 },
+        { side: 'left', x: 768 },
       ];
       order.forEach(({ side, x }) => {
         const matchingZone = zonesRef.current.find(z => z.side === side);
         const viewName = (matchingZone && matchingZone.name && matchingZone.name.trim()) ? matchingZone.name.trim() : side;
-        const comp = buildCompositeCanvas(viewName, zonesRef.current, pName, 512, 1024, side);
-        ctx.drawImage(comp, x, 0, 512, 1024);
+        const comp = buildCompositeCanvas(viewName, zonesRef.current, pName, 256, 512, side);
+        ctx.drawImage(comp, x, 0, 256, 512);
       });
 
       // Propagate to all cylinder mesh materials — but never touch meshes that
@@ -950,7 +1053,8 @@ export default function SetupThreePreview({
       faceSlots.forEach(({ index, side }) => {
         const matchingZone = zonesRef.current.find(z => z.side === side);
         const viewName = (matchingZone && matchingZone.name && matchingZone.name.trim()) ? matchingZone.name.trim() : side;
-        const comp = buildCompositeCanvas(viewName, zonesRef.current, pName, 1024, 1024, side);
+        // 512×512 is sufficient for zone overlays — 4× fewer pixels than 1024×1024.
+        const comp = buildCompositeCanvas(viewName, zonesRef.current, pName, 512, 512, side);
         let tex = texturesRef.current[viewName];
         if (!tex) {
           tex = new THREE.CanvasTexture(comp);
@@ -994,6 +1098,8 @@ export default function SetupThreePreview({
         });
       });
     }
+    // Scene has changed — request a redraw
+    needsRenderRef.current = true;
   }
 
   // ── Model builders (ported from HTML verbatim) ────────────────────────────
@@ -1001,6 +1107,7 @@ export default function SetupThreePreview({
   function buildModel(scene: THREE.Scene, prod: Product) {
     modelReadyRef.current = false;
     isGltfModelRef.current = false;
+    lastDecalSigRef.current = ''; // new product must always rebuild decals
 
     // Remove old model
     if (modelGroupRef.current) {
@@ -1023,9 +1130,10 @@ export default function SetupThreePreview({
 
     // Helper to finalize group after build
     const finalize = () => {
+      // Shadows disabled — no need to set castShadow/receiveShadow.
       group.traverse((child) => {
         const mesh = child as THREE.Mesh;
-        if (mesh.isMesh) { mesh.castShadow = true; mesh.receiveShadow = true; }
+        if (mesh.isMesh) { mesh.castShadow = false; mesh.receiveShadow = false; }
       });
       if (floorRef.current) {
         const box = new THREE.Box3().setFromObject(group);
@@ -1053,8 +1161,10 @@ export default function SetupThreePreview({
       }
 
       modelReadyRef.current = true;
-      updateTextures();
+      needsRenderRef.current = true;
       onReady?.();
+      // Defer decal/texture rebuild to next tick so the model is visible first
+      setTimeout(() => { updateTextures(); needsRenderRef.current = true; }, 0);
     };
 
     if (model3dUrl) {
@@ -1076,11 +1186,15 @@ export default function SetupThreePreview({
         shapeTypeRef.current = 'flat';
       }
 
-      const loader = new GLTFLoader();
-      loader.load(
-        model3dUrl,
-        (gltf: any) => {
-          const model = gltf.scene;
+      // Use centralized DRACO-enabled loader with in-memory cache (modelLoader.ts).
+      // This replaces the old Cache API / blob-URL dance. HTTP cache + in-memory
+      // Map are sufficient and avoid the 'neura-3d-models-cache' CacheStorage overhead.
+      loadGLB(model3dUrl)
+        .then((gltf) => {
+          // Guard: product switched or component unmounted while loading
+          if (modelGroupRef.current !== group) return;
+
+          const model = gltf.scene.clone(true); // clone so cached scene stays reusable
 
           // ── Normalize scale + center ──────────────────────────────────────
           const box = new THREE.Box3().setFromObject(model);
@@ -1093,12 +1207,6 @@ export default function SetupThreePreview({
           // ── Bake a front-facing orientation ───────────────────────────────
           // App assumes group rotation (0,0,0) = product FRONT faces camera (+Z).
           // Many Tripo/AI bag GLTFs arrive with a different yaw.
-          //
-          // For bag-8k specifically:
-          //   0°     → right side faces camera
-          //   +90°   → back faces camera
-          //   -90°   → front faces camera  ← correct
-          //
           // Override with product.model_rotation_y (radians) when needed.
           const explicitYaw = (prod as any).model_rotation_y;
           const n = (prod.name || '').toLowerCase();
@@ -1122,20 +1230,22 @@ export default function SetupThreePreview({
 
           model.traverse((child: any) => {
             if (child.isMesh) {
-              child.castShadow = true;
-              child.receiveShadow = true;
-              // Keep original Tripo materials and textures exactly as provided —
-              // flag them so updateTextures() never overwrites .map/.color below.
+              // NOTE: we do NOT dispose this model's geometry/materials on unmount
+              // because gltf.scene.clone(true) shares them with the cached scene
+              // in modelLoader.ts. Disposing here would corrupt the cache.
               child.userData.isOriginalModel = true;
             }
           });
           isGltfModelRef.current = true;
           group.add(model);
           finalize();
-        },
-        undefined,
-        () => { isGltfModelRef.current = false; buildFallback(name, shape, group, finalize); }
-      );
+        })
+        .catch((err) => {
+          console.error('GLB load failed', err);
+          if (modelGroupRef.current !== group) return;
+          isGltfModelRef.current = false;
+          buildFallback(name, shape, group, finalize);
+        });
     } else {
       isGltfModelRef.current = false;
       buildFallback(name, shape, group, finalize);
@@ -1215,7 +1325,8 @@ export default function SetupThreePreview({
       new THREE.Vector2(0.36, 1.95), new THREE.Vector2(0.33, 2.10),
       new THREE.Vector2(0.38, 2.18), new THREE.Vector2(0.38, 2.30),
     ];
-    group.add(new THREE.Mesh(new THREE.LatheGeometry(pts, 96).rotateY(Math.PI * 0.75), makeCylMat()));
+    // 48 segments instead of 96 — halves vertex count with no visible quality difference.
+    group.add(new THREE.Mesh(new THREE.LatheGeometry(pts, 48).rotateY(Math.PI * 0.75), makeCylMat()));
   }
 
   function buildMug(group: THREE.Group) {
@@ -1223,12 +1334,13 @@ export default function SetupThreePreview({
     (bodyMat as any).side = THREE.DoubleSide;
     const plainMat = makePlainMat();
 
-    const outer = new THREE.Mesh(new THREE.CylinderGeometry(0.95, 0.95, 3, 64, 1, true).rotateY(Math.PI * 0.75), bodyMat);
+    // Reduced segment counts (32 instead of 64) — same visual quality, half the vertices.
+    const outer = new THREE.Mesh(new THREE.CylinderGeometry(0.95, 0.95, 3, 32, 1, true).rotateY(Math.PI * 0.75), bodyMat);
     group.add(outer);
-    group.add(new THREE.Mesh(new THREE.CylinderGeometry(0.87, 0.87, 2.8, 64, 1, true), plainMat));
-    const rim = new THREE.Mesh(new THREE.RingGeometry(0.87, 0.95, 64), plainMat);
+    group.add(new THREE.Mesh(new THREE.CylinderGeometry(0.87, 0.87, 2.8, 32, 1, true), plainMat));
+    const rim = new THREE.Mesh(new THREE.RingGeometry(0.87, 0.95, 32), plainMat);
     rim.rotation.x = -Math.PI / 2; rim.position.y = 1.5; group.add(rim);
-    const bot = new THREE.Mesh(new THREE.CircleGeometry(0.95, 64), plainMat);
+    const bot = new THREE.Mesh(new THREE.CircleGeometry(0.95, 32), plainMat);
     bot.rotation.x = Math.PI / 2; bot.position.y = -1.5; group.add(bot);
 
     // Handle
@@ -1238,7 +1350,7 @@ export default function SetupThreePreview({
       new THREE.Vector3(1.66, -0.40, 0), new THREE.Vector3(1.22, -0.80, 0),
       new THREE.Vector3(0.94, -0.95, 0),
     ];
-    const handleGeo = new THREE.TubeGeometry(new THREE.CatmullRomCurve3(hPts), 24, 0.09, 10, false);
+    const handleGeo = new THREE.TubeGeometry(new THREE.CatmullRomCurve3(hPts), 16, 0.09, 8, false);
     group.add(new THREE.Mesh(handleGeo, plainMat));
   }
 
@@ -1249,9 +1361,9 @@ export default function SetupThreePreview({
       new THREE.Vector2(0.88, 0.5), new THREE.Vector2(0.92, 1.6),
       new THREE.Vector2(0.92, 1.8), new THREE.Vector2(0.0, 1.8),
     ];
-    group.add(new THREE.Mesh(new THREE.LatheGeometry(pts, 64).rotateY(Math.PI * 0.75), makeCylMat()));
+    group.add(new THREE.Mesh(new THREE.LatheGeometry(pts, 32).rotateY(Math.PI * 0.75), makeCylMat()));
     const lidMat = new THREE.MeshPhysicalMaterial({ color: 0x5a636a, roughness: 0.35, metalness: 0.1 });
-    const lid = new THREE.Mesh(new THREE.CylinderGeometry(0.94, 0.94, 0.5, 32), lidMat);
+    const lid = new THREE.Mesh(new THREE.CylinderGeometry(0.94, 0.94, 0.5, 24), lidMat);
     lid.position.y = 2.05; group.add(lid);
   }
 
@@ -1582,37 +1694,66 @@ export default function SetupThreePreview({
       <div style={{ position: 'absolute', inset: 0, pointerEvents: 'none', overflow: 'hidden' }}>
         {zones.map((z, idx) => {
           if (z.source === '3d' && z.point3d) {
+            const active = activeZoneIndex === idx;
             return (
-              <button
-                key={idx}
-                ref={el => { buttonRefs.current[idx] = el; }}
-                onClick={(e) => { e.stopPropagation(); onDeleteZone?.(idx); }}
-                onMouseDown={(e) => e.stopPropagation()}
-                title="Delete 3D zone"
-                aria-label="Delete 3D zone"
-                style={{
-                  position: 'absolute',
-                  display: 'none',
-                  transform: 'translate(-50%, -50%)',
-                  width: 24,
-                  height: 24,
-                  background: 'rgba(217,45,32,0.85)',
-                  border: '2px solid rgba(255,255,255,0.9)',
-                  borderRadius: '50%',
-                  color: '#fff',
-                  cursor: 'pointer',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  fontSize: 12,
-                  fontWeight: 800,
-                  lineHeight: 1,
-                  boxShadow: '0 2px 8px rgba(0,0,0,0.35)',
-                  zIndex: 200,
-                  pointerEvents: 'auto',
-                }}
-              >
-                ✕
-              </button>
+              <React.Fragment key={idx}>
+                <div
+                  ref={el => { zoneNameRefs.current[idx] = el; }}
+                  className={`stp-zone-name ${active ? 'is-active' : ''}`}
+                  style={{
+                    position: 'absolute',
+                    display: 'none',
+                    transform: 'translate(-50%, -100%)',
+                    maxWidth: 220,
+                    padding: '5px 9px',
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
+                    whiteSpace: 'nowrap',
+                    border: '1.5px solid #fff',
+                    borderRadius: 999,
+                    background: '#0D6E63',
+                    color: '#fff',
+                    boxShadow: '0 4px 14px rgba(13,110,99,.38)',
+                    fontSize: 11,
+                    fontWeight: 800,
+                    lineHeight: 1,
+                    pointerEvents: 'none',
+                    zIndex: 210,
+                  }}
+                >
+                  {String(z.name || '').trim() || 'Unnamed view'}
+                </div>
+                <button
+                  key={`delete-${idx}`}
+                  ref={el => { buttonRefs.current[idx] = el; }}
+                  onClick={(e) => { e.stopPropagation(); onDeleteZone?.(idx); }}
+                  onMouseDown={(e) => e.stopPropagation()}
+                  title="Delete 3D zone"
+                  aria-label="Delete 3D zone"
+                  style={{
+                    position: 'absolute',
+                    display: 'none',
+                    transform: 'translate(-50%, -50%)',
+                    width: 24,
+                    height: 24,
+                    background: 'rgba(217,45,32,0.85)',
+                    border: '2px solid rgba(255,255,255,0.9)',
+                    borderRadius: '50%',
+                    color: '#fff',
+                    cursor: 'pointer',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    fontSize: 12,
+                    fontWeight: 800,
+                    lineHeight: 1,
+                    boxShadow: '0 2px 8px rgba(0,0,0,0.35)',
+                    zIndex: 200,
+                    pointerEvents: 'auto',
+                  }}
+                >
+                  ✕
+                </button>
+              </React.Fragment>
             );
           }
           return null;

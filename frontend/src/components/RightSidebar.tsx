@@ -11,6 +11,10 @@ import {
   Trash2,
   Wand2,
   Layers,
+  ChevronUp,
+  ChevronDown,
+  Lock,
+  Unlock,
 } from 'lucide-react';
 import type { Product, DesignZone } from '../types';
 import { getSideImageUrl, resolveImageUrl } from '../utils/productImages';
@@ -24,6 +28,7 @@ interface Props {
   opacity: number;
   onOpacityChange: (v: number) => void;
   removeBgEnabled: boolean;
+  isRemovingBg?: boolean;
   onToggleRemoveBg: () => void;
   onFlipHorizontal: () => void;
   onFlipVertical: () => void;
@@ -42,10 +47,10 @@ interface Props {
   setPhysicalSize?: (w: number, h: number, lockProportions: boolean, actualZoneW: number, actualZoneH: number) => void;
   setPhysicalPlacement?: (left: number, top: number, actualZoneW: number, actualZoneH: number) => void;
   viewMode?: '2d' | '3d';
+  imprintMethod: string;
   selectedZoneId: string | null;
   onZoneSelect: (zoneId: string) => void;
 }
-
 
 function readNumber(value: unknown, fallback: number) {
   const next = Number(value);
@@ -61,6 +66,7 @@ export default function RightSidebar({
   opacity,
   onOpacityChange,
   removeBgEnabled,
+  isRemovingBg = false,
   onToggleRemoveBg,
   onFlipHorizontal,
   onFlipVertical,
@@ -79,6 +85,7 @@ export default function RightSidebar({
   setPhysicalSize,
   setPhysicalPlacement,
   viewMode = '2d',
+  imprintMethod,
   selectedZoneId,
   onZoneSelect,
 }: Props) {
@@ -104,9 +111,7 @@ export default function RightSidebar({
     actualZoneH = currentZoneConfig.actual_height ?? 12.0;
   }
 
-  // Get current stats - call every render so values stay live
   const stats = selectedObject && getPhysicalStats ? getPhysicalStats(actualZoneW, actualZoneH) : null;
-  // When stats are unavailable, default W/H to max so panel is always meaningful
   const statW = stats ? Number(stats.width.toFixed(2)) : (selectedObject ? actualZoneW : 0);
   const statH = stats ? Number(stats.height.toFixed(2)) : (selectedObject ? actualZoneH : 0);
   const statLeft = stats ? Number(stats.left.toFixed(2)) : 0;
@@ -115,14 +120,10 @@ export default function RightSidebar({
   const handleWChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     let v = parseFloat(e.target.value) || 0.01;
     if (v > actualZoneW) v = actualZoneW;
-
     let newH = statH;
     if (proportionsLocked && statW > 0) {
       newH = (v / statW) * statH;
-      if (newH > actualZoneH) {
-        newH = actualZoneH;
-        v = (newH / statH) * statW;
-      }
+      if (newH > actualZoneH) { newH = actualZoneH; v = (newH / statH) * statW; }
     }
     setPhysicalSize?.(v, newH, proportionsLocked, actualZoneW, actualZoneH);
     forceRender(x => x + 1);
@@ -131,14 +132,10 @@ export default function RightSidebar({
   const handleHChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     let v = parseFloat(e.target.value) || 0.01;
     if (v > actualZoneH) v = actualZoneH;
-
     let newW = statW;
     if (proportionsLocked && statH > 0) {
       newW = (v / statH) * statW;
-      if (newW > actualZoneW) {
-        newW = actualZoneW;
-        v = (newW / statW) * statH;
-      }
+      if (newW > actualZoneW) { newW = actualZoneW; v = (newW / statW) * statH; }
     }
     setPhysicalSize?.(newW, v, proportionsLocked, actualZoneW, actualZoneH);
     forceRender(x => x + 1);
@@ -154,128 +151,128 @@ export default function RightSidebar({
     forceRender(x => x + 1);
   };
 
+  // Build view tabs
+  const filteredZones = zones.filter(z => viewMode === '3d' ? z.source === '3d' : z.source !== '3d');
+  const tabs: { key: string; label: string; physicalSide: string }[] = [];
+  const seen = new Set<string>();
+  filteredZones.forEach(z => {
+    const label = (z.name && z.name.trim()) ? z.name.trim() : z.side.charAt(0).toUpperCase() + z.side.slice(1);
+    const key = (z.name && z.name.trim()) ? z.name.trim() : z.side;
+    if (!seen.has(key)) { seen.add(key); tabs.push({ key, label, physicalSide: z.side }); }
+  });
+  if (tabs.length === 0) tabs.push({ key: 'front', label: 'Front', physicalSide: 'front' });
+
+  // Multi-zone picker on same side
+  let relevantZones = zones.filter(z => {
+    const zoneName = z.name && z.name.trim() ? z.name.trim() : z.side;
+    return z.side === currentSide || zoneName === currentSide;
+  });
+  const true2DZones = relevantZones.filter(z => z.source !== '3d');
+
   return (
-    <aside className="studio-sidebar studio-sidebar-right">
-      <section className="studio-right-section">
-        <div className="studio-section-kicker">Views</div>
-        <div className="studio-view-grid">
-          {(() => {
-            const filteredZones = zones.filter(z => viewMode === '3d' ? z.source === '3d' : z.source !== '3d');
-            // Only show tabs for zones that have at least one zone defined in the current mode
-            const tabs: { key: string; label: string; physicalSide: string }[] = [];
-            const seen = new Set<string>();
-            filteredZones.forEach(z => {
-              const label = (z.name && z.name.trim()) ? z.name.trim() : z.side.charAt(0).toUpperCase() + z.side.slice(1);
-              const key = (z.name && z.name.trim()) ? z.name.trim() : z.side;
-              if (!seen.has(key)) {
-                seen.add(key);
-                tabs.push({ key, label, physicalSide: z.side });
-              }
-            });
-            // If no zones for the current mode, show front as default fallback
-            if (tabs.length === 0) {
-              tabs.push({ key: 'front', label: 'Front', physicalSide: 'front' });
-            }
-            return tabs.map(({ key, label, physicalSide }) => {
-              const imageUrl = resolveImageUrl(getSideImageUrl(product, physicalSide), `${product.name} ${physicalSide}`);
-              return (
-                <button
-                  type="button"
-                  key={key}
-                  className={`studio-view-tile ${currentSide === key ? 'active' : ''}`}
-                  onClick={() => onSideChange(key)}
-                >
-                  <span className="studio-view-thumb">
-                    <img src={imageUrl} alt={`${label} view`} />
-                  </span>
-                  <span>{label}</span>
-                </button>
-              );
-            });
-          })()}
-        </div>
-      </section>
+    <aside className="sb2-right-sidebar">
 
-      {/* ── Optional Zone Picker if multiple zones exist on this side ── */}
-      {(() => {
-        let relevantZones = zones.filter(z => {
-          const zoneName = z.name && z.name.trim() ? z.name.trim() : z.side;
-          return z.side === currentSide || zoneName === currentSide;
-        });
-
-        // Exclude 3D-only zones since we configure physics in 2D space
-        const true2DZones = relevantZones.filter(z => z.source !== '3d');
-
-        if (true2DZones.length > 1) {
-          return (
-            <section className="studio-right-section" style={{ paddingBottom: '8px' }}>
-              <div className="studio-section-kicker">Select Imprint Area</div>
-              <select
-                className="studio-input"
-                style={{ width: '100%', padding: '6px', fontSize: '12.5px', borderRadius: '4px', border: '1px solid #cbd5e1' }}
-                value={selectedZoneId || true2DZones[0].id}
-                onChange={(e) => onZoneSelect(e.target.value)}
+      {/* ── VIEWS section ── */}
+      <div className="sb2-rs-section">
+        <div className="sb2-rs-label">VIEWS</div>
+        <div className="sb2-view-grid">
+          {tabs.map(({ key, label, physicalSide }) => {
+            const imageUrl = resolveImageUrl(getSideImageUrl(product, physicalSide), `${product.name} ${physicalSide}`);
+            return (
+              <button
+                key={key}
+                type="button"
+                className={`sb2-view-tile ${currentSide === key ? 'active' : ''}`}
+                onClick={() => onSideChange(key)}
               >
-                {true2DZones.map((z, idx) => (
-                  <option key={z.id} value={z.id}>
-                    {z.name ? z.name : `Zone ${idx + 1}`} ({z.actual_width}" x {z.actual_height}")
-                  </option>
-                ))}
-              </select>
-            </section>
-          );
-        }
-        return null;
-      })()}
+                <span className="sb2-view-thumb">
+                  <img src={imageUrl} alt={`${label} view`} />
+                </span>
+                <span>{label}</span>
+              </button>
+            );
+          })}
+        </div>
+      </div>
 
+      {/* ── Zone Picker (multi-zone) ── */}
+      {true2DZones.length > 1 && (
+        <div className="sb2-rs-section">
+          <div className="sb2-rs-label">IMPRINT AREA</div>
+          <div className="sb2-zone-pills">
+            {true2DZones.map((z, idx) => (
+              <button
+                key={z.id}
+                type="button"
+                className={`sb2-zone-pill ${(selectedZoneId || String(true2DZones[0].id)) === String(z.id) ? 'active' : ''}`}
+                onClick={() => onZoneSelect(String(z.id))}
+              >
+                {z.name ? z.name : `Zone ${idx + 1}`}
+                <small>{z.actual_width}″×{z.actual_height}″</small>
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* ── Sizing & Placement ── */}
       {selectedObject && (
-        <section className="studio-right-section">
-          <div className="studio-section-kicker">
-            Sizing & Placement
-            <span style={{ marginLeft: 6, fontSize: 10, fontWeight: 500, color: viewMode === '3d' ? '#8b5cf6' : '#3b82f6', background: viewMode === '3d' ? '#ede9fe' : '#eff6ff', padding: '1px 6px', borderRadius: 4 }}>
-              {viewMode === '3d' ? '3D Canvas' : '2D Canvas'}
+        <div className="sb2-rs-section">
+          <div className="sb2-rs-label">
+            SIZE &amp; PLACEMENT
+            <span className={`sb2-mode-badge ${viewMode === '3d' ? 'mode-3d' : 'mode-2d'}`}>
+              {viewMode === '3d' ? '3D' : '2D'}
             </span>
           </div>
 
-          <div style={{ display: 'flex', alignItems: 'flex-end', gap: '8px', marginBottom: '8px' }}>
-            <div style={{ flex: 1 }}>
-              <label style={{ fontSize: '11px', color: '#64748b', fontWeight: 600 }}>Sizing: H"</label>
-              <input
-                type="number" step="0.01"
-                min="0.01"
-                max={actualZoneH}
-                value={statH}
-                onChange={handleHChange}
-                style={{ width: '100%', padding: '4px', fontSize: '12px', border: '1px solid #cbd5e1', borderRadius: '4px' }}
-              />
+          <div className="sb2-size-row">
+            <div className="sb2-size-field">
+              <label>H″</label>
+              <input type="number" step="0.01" min="0.01" max={actualZoneH} value={statH} onChange={handleHChange} />
             </div>
-            <div style={{ flex: 1 }}>
-              <label style={{ fontSize: '11px', color: '#64748b', fontWeight: 600 }}>W"</label>
-              <input
-                type="number" step="0.01"
-                min="0.01"
-                max={actualZoneW}
-                value={statW}
-                onChange={handleWChange}
-                style={{ width: '100%', padding: '4px', fontSize: '12px', border: '1px solid #cbd5e1', borderRadius: '4px' }}
-              />
+            <div className="sb2-size-field">
+              <label>W″</label>
+              <input type="number" step="0.01" min="0.01" max={actualZoneW} value={statW} onChange={handleWChange} />
             </div>
             <button
               type="button"
+              className={`sb2-lock-btn ${proportionsLocked ? 'locked' : ''}`}
               onClick={() => setProportionsLocked(!proportionsLocked)}
-              style={{ padding: '6px', fontSize: '11px', background: proportionsLocked ? '#eff6ff' : 'transparent', color: proportionsLocked ? '#2563eb' : '#64748b', border: proportionsLocked ? '1px solid #bfdbfe' : '1px solid transparent', borderRadius: '4px', display: 'flex', alignItems: 'center', gap: '4px' }}
+              title={proportionsLocked ? 'Unlock proportions' : 'Lock proportions'}
             >
-              {proportionsLocked ? 'Locked' : 'Unlock'}
+              {proportionsLocked ? <Lock size={13} /> : <Unlock size={13} />}
             </button>
           </div>
-          <div style={{ fontSize: '10px', color: '#94a3b8', marginBottom: '16px', textAlign: 'center' }}>
-            Max Area {actualZoneW}" x {actualZoneH}"
-          </div>
+          <div className="sb2-zone-max-hint">Max {actualZoneW}″ × {actualZoneH}″</div>
+          {imprintMethod.toLowerCase().includes('embroidery') && stats && (
+            <div style={{
+              marginTop: 12,
+              padding: '10px 12px',
+              border: '1px solid #e2e8f0',
+              borderRadius: 8,
+              background: '#f8fafc',
+            }}>
+              <div style={{ fontSize: 10, fontWeight: 700, letterSpacing: '0.08em', color: '#64748b' }}>
+                ESTIMATED STITCH COUNT
+              </div>
+              <strong style={{ display: 'block', marginTop: 4, fontSize: 15, color: '#1e293b' }}>
+                {Math.round(statW * statH * 1200).toLocaleString()}–{Math.round(statW * statH * 2200).toLocaleString()} stitches
+              </strong>
+              <small style={{ display: 'block', marginTop: 4, color: '#64748b', lineHeight: 1.4 }}>
+                Approximate range from the placed area; final count depends on embroidery digitizing.
+              </small>
+            </div>
+          )}
 
-          <div style={{ marginBottom: '12px' }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '11px', fontWeight: 600, color: '#475569', marginBottom: '4px' }}>
-              <span>Left/Right Placement: {statLeft}"</span>
-              <button type="button" onClick={() => { setPhysicalPlacement?.(0, statTop, actualZoneW, actualZoneH); forceRender(x => x + 1); }} disabled={actualZoneW - statW <= 0.1} style={{ color: actualZoneW - statW <= 0.1 ? '#94a3b8' : '#3b82f6', background: 'none', border: 'none', cursor: actualZoneW - statW <= 0.1 ? 'not-allowed' : 'pointer', padding: 0 }}>Reset</button>
+          <div className="sb2-placement-field">
+            <div className="sb2-placement-label">
+              <span>Left / Right — {statLeft}″</span>
+              <button
+                type="button"
+                className="sb2-reset-btn"
+                onClick={() => { setPhysicalPlacement?.(0, statTop, actualZoneW, actualZoneH); forceRender(x => x + 1); }}
+                disabled={actualZoneW - statW <= 0.1}
+              >Reset</button>
             </div>
             <input
               type="range"
@@ -285,14 +282,19 @@ export default function RightSidebar({
               value={statLeft}
               onChange={handleLeftChange}
               disabled={actualZoneW - statW <= 0.1}
-              style={{ width: '100%', opacity: actualZoneW - statW <= 0.1 ? 0.5 : 1, cursor: actualZoneW - statW <= 0.1 ? 'not-allowed' : 'pointer' }}
+              style={{ opacity: actualZoneW - statW <= 0.1 ? 0.4 : 1 }}
             />
           </div>
 
-          <div style={{ marginBottom: '12px' }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '11px', fontWeight: 600, color: '#475569', marginBottom: '4px' }}>
-              <span>Up/Down Placement: {statTop}"</span>
-              <button type="button" onClick={() => { setPhysicalPlacement?.(statLeft, 0, actualZoneW, actualZoneH); forceRender(x => x + 1); }} disabled={actualZoneH - statH <= 0.1} style={{ color: actualZoneH - statH <= 0.1 ? '#94a3b8' : '#3b82f6', background: 'none', border: 'none', cursor: actualZoneH - statH <= 0.1 ? 'not-allowed' : 'pointer', padding: 0 }}>Reset</button>
+          <div className="sb2-placement-field">
+            <div className="sb2-placement-label">
+              <span>Up / Down — {statTop}″</span>
+              <button
+                type="button"
+                className="sb2-reset-btn"
+                onClick={() => { setPhysicalPlacement?.(statLeft, 0, actualZoneW, actualZoneH); forceRender(x => x + 1); }}
+                disabled={actualZoneH - statH <= 0.1}
+              >Reset</button>
             </div>
             <input
               type="range"
@@ -302,59 +304,36 @@ export default function RightSidebar({
               value={statTop}
               onChange={handleTopChange}
               disabled={actualZoneH - statH <= 0.1}
-              style={{ width: '100%', opacity: actualZoneH - statH <= 0.1 ? 0.5 : 1, cursor: actualZoneH - statH <= 0.1 ? 'not-allowed' : 'pointer' }}
+              style={{ opacity: actualZoneH - statH <= 0.1 ? 0.4 : 1 }}
             />
           </div>
-
-        </section>
+        </div>
       )}
 
-      <section className="studio-right-section">
-        <div className="studio-section-kicker">Layers ({layers.length})</div>
-        <div className="studio-layers-list">
+      {/* ── Layers ── */}
+      <div className="sb2-rs-section">
+        <div className="sb2-rs-label">LAYERS ({layers.length})</div>
+        <div className="sb2-layers-list">
           {layers.length === 0 ? (
-            <div className="studio-layer-empty">No objects added to this view.</div>
+            <div className="sb2-layers-empty">
+              <Layers size={20} style={{ opacity: 0.3 }} />
+              <span>No objects on this view</span>
+            </div>
           ) : (
             layers.map((layer, idx) => (
-              <div key={layer.id} className={`studio-layer-item ${layer.isSelected ? 'active' : ''}`}>
-                <div
-                  className="studio-layer-info"
-                  onClick={() => onSelectLayer(layer.id)}
-                  style={{ cursor: 'pointer', flex: 1, display: 'flex', alignItems: 'center', gap: '8px' }}
-                >
-                  <Layers size={14} style={{ color: layer.isSelected ? '#6366f1' : '#94a3b8' }} />
-                  <span style={{ fontSize: '12px', color: layer.isSelected ? '#1e293b' : '#475569', fontWeight: layer.isSelected ? 600 : 400 }}>
-                    {layer.name}
-                  </span>
+              <div key={layer.id} className={`sb2-layer-item ${layer.isSelected ? 'active' : ''}`}>
+                <div className="sb2-layer-info" onClick={() => onSelectLayer(layer.id)}>
+                  <Layers size={13} style={{ color: layer.isSelected ? '#6366f1' : '#94a3b8', flexShrink: 0 }} />
+                  <span>{layer.name}</span>
                 </div>
-                <div className="studio-layer-actions" style={{ display: 'flex', gap: '4px' }}>
-                  <button
-                    type="button"
-                    className="studio-icon-btn"
-                    title="Move Up"
-                    onClick={() => onMoveLayer(layer.id, 'up')}
-                    disabled={idx === 0}
-                    style={{ padding: '4px', opacity: idx === 0 ? 0.3 : 1 }}
-                  >
-                    ↑
+                <div className="sb2-layer-btns">
+                  <button type="button" onClick={() => onMoveLayer(layer.id, 'up')} disabled={idx === 0} title="Move Up">
+                    <ChevronUp size={12} />
                   </button>
-                  <button
-                    type="button"
-                    className="studio-icon-btn"
-                    title="Move Down"
-                    onClick={() => onMoveLayer(layer.id, 'down')}
-                    disabled={idx === layers.length - 1}
-                    style={{ padding: '4px', opacity: idx === layers.length - 1 ? 0.3 : 1 }}
-                  >
-                    ↓
+                  <button type="button" onClick={() => onMoveLayer(layer.id, 'down')} disabled={idx === layers.length - 1} title="Move Down">
+                    <ChevronDown size={12} />
                   </button>
-                  <button
-                    type="button"
-                    className="studio-icon-btn danger"
-                    title="Delete"
-                    onClick={() => onDeleteLayer(layer.id)}
-                    style={{ padding: '4px', color: '#ef4444' }}
-                  >
+                  <button type="button" className="danger" onClick={() => onDeleteLayer(layer.id)} title="Delete">
                     <Trash2 size={12} />
                   </button>
                 </div>
@@ -362,35 +341,67 @@ export default function RightSidebar({
             ))
           )}
         </div>
-      </section>
+      </div>
 
-      <section className="studio-right-section">
-        <div className="studio-section-kicker">Quick Actions</div>
-        <div className="studio-action-grid">
-          <button type="button" onClick={onFlipHorizontal}><FlipHorizontal size={16} />Flip H</button>
-          <button type="button" onClick={onFlipVertical}><FlipVertical size={16} />Flip V</button>
-          <button type="button" onClick={onCenterSelected}><AlignCenter size={16} />Center</button>
-          <button type="button" onClick={onFitSelected}><Maximize2 size={16} />Fit Area</button>
-          <button type="button" onClick={onToggleRemoveBg} className={removeBgEnabled ? 'active' : ''}><Wand2 size={16} />Remove BG</button>
-          <button type="button" onClick={onDeleteObject} className="danger"><Trash2 size={16} />Delete</button>
+      {/* ── Quick Actions ── */}
+      <div className="sb2-rs-section">
+        <div className="sb2-rs-label">QUICK ACTIONS</div>
+        <div className="sb2-action-grid">
+          <button type="button" className="sb2-action-btn" onClick={onFlipHorizontal}>
+            <FlipHorizontal size={15} /><span>Flip H</span>
+          </button>
+          <button type="button" className="sb2-action-btn" onClick={onFlipVertical}>
+            <FlipVertical size={15} /><span>Flip V</span>
+          </button>
+          <button type="button" className="sb2-action-btn" onClick={onCenterSelected}>
+            <AlignCenter size={15} /><span>Center</span>
+          </button>
+          <button type="button" className="sb2-action-btn" onClick={onFitSelected}>
+            <Maximize2 size={15} /><span>Fit Area</span>
+          </button>
+          <button
+            type="button"
+            className={`sb2-action-btn ${removeBgEnabled && !selectedObject ? 'active' : ''}`}
+            onClick={onToggleRemoveBg}
+            disabled={isRemovingBg}
+            title={selectedObject?.type === 'image'
+              ? 'Remove background from the selected image'
+              : selectedObject
+                ? 'Select an image layer to remove its background'
+                : 'Toggle automatic removal for the next uploaded logo'}
+          >
+            <Wand2 size={15} /><span>{isRemovingBg ? 'Processing…' : 'Remove BG'}</span>
+          </button>
+          <button type="button" className="sb2-action-btn danger" onClick={onDeleteObject}>
+            <Trash2 size={15} /><span>Delete</span>
+          </button>
         </div>
-      </section>
+      </div>
 
-      <section className="studio-right-section studio-output-section">
-        <div className="studio-section-kicker">Output</div>
-        <div className="studio-output-stack">
-          <button type="button" className="studio-output-btn primary" onClick={onDownload3D}><ImageDown size={16} />Export 3D</button>
-          <button type="button" className="studio-output-btn" onClick={onDownload2D}><Download size={16} />Export 2D</button>
-          <div className="studio-two-col">
-            <button type="button" className="studio-outline-btn" onClick={onClearSide}>Clear Side</button>
-            <button type="button" className="studio-outline-btn" onClick={onResetAll}><RotateCcw size={14} />Reset</button>
+      {/* ── Output ── */}
+      <div className="sb2-rs-section sb2-output-section">
+        <div className="sb2-rs-label">EXPORT</div>
+        <div className="sb2-output-stack">
+          <button type="button" className="sb2-export-btn primary" onClick={onDownload3D}>
+            <ImageDown size={15} /> Export 3D
+          </button>
+          <button type="button" className="sb2-export-btn" onClick={onDownload2D}>
+            <Download size={15} /> Export 2D
+          </button>
+          <div className="sb2-row-2">
+            <button type="button" className="sb2-outline-btn2" onClick={onClearSide}>Clear Side</button>
+            <button type="button" className="sb2-outline-btn2" onClick={onResetAll}>
+              <RotateCcw size={12} /> Reset
+            </button>
           </div>
         </div>
-        <div className="studio-properties-hint">
-          <SlidersHorizontal size={14} />
-          <span>{selectedObject ? 'Selected layer properties are synced from the design canvas.' : 'Add artwork or text to activate layer controls.'}</span>
-        </div>
-      </section>
+        {selectedObject && (
+          <div className="sb2-hint-row">
+            <SlidersHorizontal size={12} />
+            <span>Layer properties synced from canvas</span>
+          </div>
+        )}
+      </div>
     </aside>
   );
 }
